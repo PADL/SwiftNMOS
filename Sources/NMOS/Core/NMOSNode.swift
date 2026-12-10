@@ -47,9 +47,10 @@ public struct NMOSControl: Sendable, Hashable {
 }
 
 public extension NMOSNodeResource.Endpoint {
-  /// Host and port as a URL writes them, an IPv6 address in brackets.
+  /// Host and port as a URL writes them, an IPv6 address in brackets and without a zone
+  /// (`urlHost`).
   var authority: String {
-    host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    "\(urlHost):\(port)"
   }
 
   /// The root of the HTTP server at this endpoint, without a trailing slash.

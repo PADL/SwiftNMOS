@@ -20,34 +20,65 @@ import NMOS
 import Synchronization
 
 /// An HTTP client that records each request and answers it from a closure, standing in
-/// for a Registration API.
+/// for a Registration API. Each request's connection has the local address a test sets.
 final class FixtureHTTPClient: NMOSHTTPClient {
   struct Request: Equatable {
     var method: HTTPMethod
     var url: URL
     var body: Data?
+    var localAddress: HTTPRequest.Address?
   }
 
   typealias Responder = @Sendable (Request) throws -> NMOSHTTPClientResponse
 
-  private let state: Mutex<(requests: [Request], responder: Responder)>
+  private struct State {
+    var requests = [Request]()
+    var responder: Responder
+    var localAddress: HTTPRequest.Address?
+  }
+
+  private let state: Mutex<State>
 
   init(responder: @escaping Responder = { _ in NMOSHTTPClientResponse(status: 200) }) {
-    state = Mutex(([], responder))
+    state = Mutex(State(responder: responder))
   }
 
   var requests: [Request] { state.withLock { $0.requests } }
+
+  /// The local address of the connections from now on: nil, as for a client that cannot
+  /// tell, until a test sets one.
+  var localAddress: HTTPRequest.Address? {
+    get { state.withLock { $0.localAddress } }
+    set { state.withLock { $0.localAddress = newValue } }
+  }
 
   func respond(with responder: @escaping Responder) {
     state.withLock { $0.responder = responder }
   }
 
   func send(_ method: HTTPMethod, _ url: URL, body: Data?) async throws -> NMOSHTTPClientResponse {
-    let request = Request(method: method, url: url, body: body)
+    try await send(method, url) { _ in body }
+  }
+
+  func send(
+    _ method: HTTPMethod,
+    _ url: URL,
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse {
+    let localAddress = localAddress
+    let request = try Request(
+      method: method, url: url, body: body(localAddress), localAddress: localAddress
+    )
     let responder = state.withLock { state in
       state.requests.append(request)
       return state.responder
     }
-    return try responder(request)
+    let response = try responder(request)
+    return NMOSHTTPClientResponse(
+      status: response.status,
+      body: response.body,
+      headers: response.headers,
+      localAddress: localAddress
+    )
   }
 }

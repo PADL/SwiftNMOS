@@ -16,7 +16,8 @@ let package = Package(
   ],
   dependencies: [
     .package(url: "https://github.com/PADL/SwiftOCA", branch: "main"),
-    .package(url: "https://github.com/swhitty/FlyingFox", from: "0.26.2"),
+    // main until a release after 0.28.0 includes #289; then from: that release
+    .package(url: "https://github.com/swhitty/FlyingFox", branch: "main"),
     .package(url: "https://github.com/apple/swift-log", from: "1.6.2"),
     .package(url: "https://github.com/apple/swift-crypto", from: "3.10.0"),
   ],

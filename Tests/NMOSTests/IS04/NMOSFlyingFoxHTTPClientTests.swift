@@ -40,6 +40,10 @@ final class NMOSFlyingFoxHTTPClientTests: XCTestCase {
       )
     }
     await server.appendRoute("DELETE /gone") { _ in HTTPResponse(statusCode: .noContent) }
+    await server.appendRoute("GET /chunked") { _ in
+      // a body of unknown length, which the server sends chunked
+      HTTPResponse(statusCode: .ok, body: HTTPBodySequence(from: Chunks(["[1,", "2,", "3]"])))
+    }
     await server.appendRoute("GET /query") { request in
       let items = request.query.map { "\($0.name)=\($0.value)" }.joined(separator: "&")
       return HTTPResponse(statusCode: .ok, body: Data(items.utf8))
@@ -74,6 +78,39 @@ final class NMOSFlyingFoxHTTPClientTests: XCTestCase {
     XCTAssertEqual(response.body, body)
     XCTAssertEqual(response.headers["location"], "/there")
     XCTAssertEqual(response.headers["x-content-type"], "application/json")
+  }
+
+  func testMakesTheBodyForTheConnectionsLocalAddress() async throws {
+    let client = NMOSFlyingFoxHTTPClient()
+    let url = try url("/x-nmos/registration/v1.3/resource")
+    let response = try await client.send(.POST, url) { localAddress in
+      guard case let .ip4(host, port) = localAddress else { return nil }
+      return Data(#"{"host":"\#(host)","port":\#(port)}"#.utf8)
+    }
+    XCTAssertEqual(response.status, 201)
+    guard case let .ip4(host, port) = response.localAddress else {
+      return XCTFail("the response gives no local address")
+    }
+    XCTAssertEqual(host, "127.0.0.1")
+    XCTAssertNotEqual(port, self.port)
+    // the server received the body made for that address
+    XCTAssertEqual(
+      String(decoding: response.body, as: UTF8.self),
+      #"{"host":"127.0.0.1","port":\#(port)}"#
+    )
+  }
+
+  func testAPlainRequestGivesItsLocalAddress() async throws {
+    let response = try await NMOSFlyingFoxHTTPClient().send(.DELETE, url("/gone"), body: nil)
+    guard case .ip4("127.0.0.1", _) = response.localAddress else {
+      return XCTFail("the response gives no local address")
+    }
+  }
+
+  func testReadsAChunkedBody() async throws {
+    let response = try await NMOSFlyingFoxHTTPClient().send(.GET, url("/chunked"), body: nil)
+    XCTAssertEqual(response.headers["transfer-encoding"], "chunked")
+    XCTAssertEqual(String(decoding: response.body, as: UTF8.self), "[1,2,3]")
   }
 
   func testSendsTheQuery() async throws {
@@ -197,5 +234,26 @@ final class NMOSFlyingFoxHTTPClientTests: XCTestCase {
     } catch {
       XCTAssertEqual(error as? NMOSHTTPClientError, .unsupportedURL(url))
     }
+  }
+}
+
+/// A body that arrives in pieces, of a length not known in advance.
+private struct Chunks: AsyncBufferedSequence, AsyncBufferedIteratorProtocol {
+  typealias Element = UInt8
+  var pieces: [String]
+
+  init(_ pieces: [String]) {
+    self.pieces = pieces
+  }
+
+  func makeAsyncIterator() -> Chunks { self }
+
+  mutating func next() async throws -> UInt8? {
+    try await nextBuffer(suggested: 1)?.first
+  }
+
+  mutating func nextBuffer(suggested count: Int) async throws -> [UInt8]? {
+    guard !pieces.isEmpty else { return nil }
+    return Array(pieces.removeFirst().utf8)
   }
 }

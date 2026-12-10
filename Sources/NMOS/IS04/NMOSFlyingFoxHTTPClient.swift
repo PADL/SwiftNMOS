@@ -27,8 +27,9 @@ public enum NMOSHTTPClientError: Error, Sendable, Equatable {
   case timedOut
 }
 
-/// Plain HTTP requests through FlyingFox, one connection per request. That is all a node
-/// needs of a Registration API, and it adds no dependency the HTTP server does not have.
+/// Plain HTTP requests through FlyingFox, one connection per request, which tells the
+/// body its local address. That is all a node needs of a Registration API, and it adds no
+/// dependency the HTTP server does not have.
 public struct NMOSFlyingFoxHTTPClient: NMOSHTTPClient {
   /// How long a whole request may take. A heartbeat that takes longer than the heartbeat
   /// interval is as good as lost, so the node passes that interval.
@@ -49,48 +50,52 @@ public struct NMOSFlyingFoxHTTPClient: NMOSHTTPClient {
   }
 
   public func send(_ method: HTTPMethod, _ url: URL, body: Data?) async throws -> NMOSHTTPClientResponse {
+    try await send(method, url) { _ in body }
+  }
+
+  public func send(
+    _ method: HTTPMethod,
+    _ url: URL,
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse {
     guard url.scheme == "http", let host = url.host, !host.isEmpty else {
       throw NMOSHTTPClientError.unsupportedURL(url)
     }
     guard let port = UInt16(exactly: url.port ?? 80) else {
       throw NMOSHTTPClientError.unsupportedURL(url)
     }
-    var headers: HTTPHeaders = [
+    // FlyingFox writes Content-Length itself
+    let headers: HTTPHeaders = [
       .host: port == 80 ? host : "\(host):\(port)",
       HTTPHeader("Accept"): "application/json",
       HTTPHeader("Connection"): "close",
     ]
-    if body != nil { headers[.contentType] = "application/json" }
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let request = HTTPRequest(
       method: method,
       version: .http11,
       path: url.path.isEmpty ? "/" : url.path,
       query: query.map { .init(name: $0.name, value: $0.value ?? "") },
-      headers: headers, body: HTTPBodySequence(data: body ?? Data())
+      headers: headers, body: HTTPBodySequence(data: Data())
     )
     let timeout = timeout
     let lookup = lookup
 
-    return try await withThrowingTaskGroup(of: NMOSHTTPClientResponse.self) { group in
-      group.addTask {
-        // inside the timeout: a name that does not resolve must not outlast the request
-        let addresses = try await Self.resolve(host: host, port: port, lookup: lookup)
-        let response = try await Self.send(request, toFirstOf: addresses)
-        var headers = [String: String]()
-        for header in response.headers {
-          headers[header.key.rawValue.lowercased()] = header.value
+    // the group awaits its tasks before it returns, so the body does not escape
+    return try await withoutActuallyEscaping(body) { body in
+      try await withThrowingTaskGroup(of: NMOSHTTPClientResponse.self) { group in
+        group.addTask {
+          // inside the timeout: a name that does not resolve must not outlast the request
+          let addresses = try await Self.resolve(host: host, port: port, lookup: lookup)
+          return try await Self.send(request, toFirstOf: addresses, bodyForLocalAddress: body)
         }
-        return try await NMOSHTTPClientResponse(
-          status: Int(response.statusCode.code), body: response.bodyData, headers: headers
-        )
+        group.addTask {
+          try await Task.sleep(for: timeout)
+          throw NMOSHTTPClientError.timedOut
+        }
+        defer { group.cancelAll() }
+        return try await group.next()!
       }
-      group.addTask {
-        try await Task.sleep(for: timeout)
-        throw NMOSHTTPClientError.timedOut
-      }
-      defer { group.cancelAll() }
-      return try await group.next()!
     }
   }
 
@@ -101,21 +106,52 @@ public struct NMOSFlyingFoxHTTPClient: NMOSHTTPClient {
 
   /// Tries each address in turn, as a name may resolve to an address the server is not
   /// listening on (IPv6 before IPv4, say). A node's requests are all safe to repeat.
-  private static func send(_ request: HTTPRequest, toFirstOf addresses: [Address]) async throws -> HTTPResponse {
+  private static func send(
+    _ request: HTTPRequest,
+    toFirstOf addresses: [Address],
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse {
     var failure: (any Error)?
     for address in addresses {
       try Task.checkCancellation()
-      var client = HTTPClient()
       do {
-        switch address {
-        case let .ip4(address): return try await client.sendHTTPRequest(request, to: address)
-        case let .ip6(address): return try await client.sendHTTPRequest(request, to: address)
+        return switch address {
+        case let .ip4(address): try await send(request, to: address, bodyForLocalAddress: body)
+        case let .ip6(address): try await send(request, to: address, bodyForLocalAddress: body)
         }
       } catch {
         failure = error
       }
     }
     throw failure ?? CancellationError()
+  }
+
+  /// Connects, sends the request with the body made for the connection's local address and
+  /// reads the response, all of its body while the connection is still open.
+  private static func send(
+    _ request: HTTPRequest,
+    to address: some SocketAddress,
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse {
+    var client = HTTPClient()
+    var localAddress: HTTPRequest.Address?
+    let response = try await client.sendHTTPRequest(to: address) { address in
+      localAddress = address
+      var request = request
+      if let payload = try body(address) {
+        request.headers[.contentType] = "application/json"
+        request.setBodyData(payload)
+      }
+      return request
+    }
+    var headers = [String: String]()
+    for header in response.headers {
+      headers[header.key.rawValue.lowercased()] = header.value
+    }
+    return try await NMOSHTTPClientResponse(
+      status: Int(response.statusCode.code), body: response.bodyData, headers: headers,
+      localAddress: localAddress
+    )
   }
 
   /// An address literal is used as it is. A name is looked up on a thread of its own,
