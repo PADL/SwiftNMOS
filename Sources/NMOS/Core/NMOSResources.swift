@@ -243,7 +243,7 @@ public struct NMOSNodeResource: NMOSResourceRepresentable {
   public var description: String
   public let tags: [String: [String]]
   /// Deprecated by IS-04 in favour of `api`, but still required.
-  public let href: String
+  public internal(set) var href: String
   public let hostname: String?
   public let api: API
   public let caps: [String: NMOSJSONValue]
@@ -311,7 +311,7 @@ public struct NMOSDeviceResource: NMOSResourceRepresentable {
   /// The schema still requires both, so they are published, and left empty.
   public let senders: [NMOSID]
   public let receivers: [NMOSID]
-  public let controls: [Control]
+  public internal(set) var controls: [Control]
 
   public init(
     id: NMOSID,

@@ -23,11 +23,20 @@ public struct NMOSHTTPClientResponse: Sendable {
   public let body: Data
   /// The response headers, keyed by lower-cased name.
   public let headers: [String: String]
+  /// The local address of the connection the request was sent on, nil where the client
+  /// cannot tell.
+  public let localAddress: HTTPRequest.Address?
 
-  public init(status: Int, body: Data = Data(), headers: [String: String] = [:]) {
+  public init(
+    status: Int,
+    body: Data = Data(),
+    headers: [String: String] = [:],
+    localAddress: HTTPRequest.Address? = nil
+  ) {
     self.status = status
     self.body = body
     self.headers = headers
+    self.localAddress = localAddress
   }
 }
 
@@ -36,4 +45,27 @@ public struct NMOSHTTPClientResponse: Sendable {
 public protocol NMOSHTTPClient: Sendable {
   /// `body` is sent as `application/json` when present.
   func send(_ method: HTTPMethod, _ url: URL, body: Data?) async throws -> NMOSHTTPClientResponse
+
+  /// Connects, then makes the body from the connection's local address and sends it on that
+  /// connection, as `application/json` when present. The response gives the same address.
+  func send(
+    _ method: HTTPMethod,
+    _ url: URL,
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse
+}
+
+public extension NMOSHTTPClient {
+  /// For a client that cannot tell the local address: the body is made for none, and the
+  /// response gives none.
+  func send(
+    _ method: HTTPMethod,
+    _ url: URL,
+    bodyForLocalAddress body: @Sendable (HTTPRequest.Address?) throws -> Data?
+  ) async throws -> NMOSHTTPClientResponse {
+    let response = try await send(method, url, body: body(nil))
+    return NMOSHTTPClientResponse(
+      status: response.status, body: response.body, headers: response.headers
+    )
+  }
 }

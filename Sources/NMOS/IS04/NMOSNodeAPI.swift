@@ -25,23 +25,25 @@ enum NMOSNodeAPI {
   static func register(on router: NMOSRouter, store: NMOSResourceStore) async {
     let base = "node/\(version)"
 
-    await router.add(.GET, "\(base)/self") { _ in
+    // each URL in a resource is at the address the client reached the node at
+    await router.add(.GET, "\(base)/self") { request in
       guard let node = await store.node else {
         throw NMOSHTTPError(.serviceUnavailable, "The node has not been described yet")
       }
-      return try .nmos(json: node)
+      return try .nmos(json: request.rehosted(.node(node), among: node.api.endpoints))
     }
 
     for kind in NMOSResourceKind.registrationOrder where kind != .node {
       let placeholder = "\(kind.rawValue)Id"
-      await router.add(.GET, "\(base)/\(kind.collection)") { _ in
-        try await .nmos(json: store.resources(kind))
+      await router.add(.GET, "\(base)/\(kind.collection)") { request in
+        let (resources, endpoints) = await store.resourcesAndEndpoints(kind)
+        return try .nmos(json: request.rehosted(resources, among: endpoints))
       }
       await router.add(.GET, "\(base)/\(kind.collection)/{\(placeholder)}") { request in
-        guard let resource = try await store.resource(kind, id: request.id(placeholder)) else {
-          throw NMOSHTTPError.notFound()
-        }
-        return try .nmos(json: resource)
+        let id = try request.id(placeholder)
+        let (resource, endpoints) = await store.resourceAndEndpoints(kind, id: id)
+        guard let resource else { throw NMOSHTTPError.notFound() }
+        return try .nmos(json: request.rehosted(resource, among: endpoints))
       }
     }
 

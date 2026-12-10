@@ -18,6 +18,7 @@
 import FlyingFox
 import Foundation
 import Logging
+import Synchronization
 
 /// A Registration API the node could register with.
 private struct NMOSRegistry: Sendable, Hashable {
@@ -77,6 +78,20 @@ actor NMOSNodeRegistration {
 
   private typealias Versions = [NMOSResourceKind: [NMOSID: NMOSTimestamp]]
 
+  /// What a resource's body was made for: whether the client gave the connection's local
+  /// address, and the endpoint the URLs were moved to, nil if they are as the node
+  /// describes them.
+  private struct Addressing: Equatable {
+    var isAddressed = false
+    var endpoint: NMOSNodeResource.Endpoint?
+  }
+
+  /// A resource as the registry holds it: its version, and what its body was made for.
+  private struct RegisteredVersion: Equatable {
+    let version: NMOSTimestamp
+    let addressing: Addressing
+  }
+
   private let configuration: NMOSNodeConfiguration
   private let store: NMOSResourceStore
   private let discovery: (any NMOSServiceDiscovery)?
@@ -94,10 +109,13 @@ actor NMOSNodeRegistration {
   /// Registries that failed since the last time every one of them had.
   private var failed = Set<URL>()
   private var current: NMOSRegistry?
+  /// The local address the latest request to the current registry was sent from: the
+  /// address the registry reaches the node at. Nil until a response gives one.
+  private var facingHost: String?
   /// Set on moving to another registry while registered: it may share the first's data.
   private var isAdopting = false
-  /// The version of each resource the registry holds.
-  private var registered = Versions()
+  /// The version of each resource the registry holds, and where its URLs are.
+  private var registered = [NMOSResourceKind: [NMOSID: RegisteredVersion]]()
   /// Versions the registry refused, which must not be offered again unchanged.
   private var rejected = Versions()
   private var lastHeartbeat: ContinuousClock.Instant?
@@ -209,6 +227,7 @@ actor NMOSNodeRegistration {
           break
         }
         current = next
+        facingHost = nil
         isAdopting = !registered.isEmpty
         logger.info("NMOS: using the Registration API at \(next.url)")
       }
@@ -274,22 +293,68 @@ actor NMOSNodeRegistration {
     for kind in NMOSResourceKind.registrationOrder {
       // nothing can be registered under a node the registry does not hold
       guard kind == .node || holds(node.id, at: registry) else { return }
-      for resource in await store.resources(kind)
-        where registered[kind]?[resource.id] != resource.version
-        && rejected[kind]?[resource.id] != resource.version
-      {
-        try await post(resource, to: registry)
+      // read as the kind is posted: nothing removed or readdressed meanwhile is posted
+      let (resources, endpoints) = await store.resourcesAndEndpoints(kind)
+      let facing = facingHost.flatMap { endpoints.endpoint(at: $0, port: nil) }
+      for resource in resources {
+        guard let posting = await posting(resource, facing: facing) else { continue }
+        try await post(posting, among: endpoints, to: registry)
         // a heartbeat has meanwhile found the node gone: the loop is woken to start again
         guard holds(node.id, at: registry) else { return }
       }
     }
   }
 
-  private func post(_ resource: NMOSResource, to registry: NMOSRegistry, isRetry: Bool = false) async throws {
+  /// The resource as it is to be posted: as the store has it if the registry holds another
+  /// version; with a new version if the registry holds this one with its URLs at another
+  /// endpoint than `facing`, as IS-04 versions change with content. Nil if neither.
+  private func posting(
+    _ resource: NMOSResource,
+    facing: NMOSNodeResource.Endpoint?
+  ) async -> NMOSResource? {
+    if isDue(resource) { return resource }
+    guard hasMoved(resource, facing: facing) else { return nil }
+    return await store.renewVersion(resource.kind, id: resource.id)
+  }
+
+  /// Whether the registry holds another version of the resource than the store, and has not
+  /// refused this one.
+  private func isDue(_ resource: NMOSResource) -> Bool {
+    registered[resource.kind]?[resource.id]?.version != resource.version
+      && rejected[resource.kind]?[resource.id] != resource.version
+  }
+
+  /// Whether the registry holds the resource with its URLs at another endpoint than
+  /// `facing`, the one the latest request to it was sent from. Only a body made for a known
+  /// local address is compared, and none is moved again once the registry has refused one.
+  private func hasMoved(_ resource: NMOSResource, facing: NMOSNodeResource.Endpoint?) -> Bool {
+    guard resource.kind.carriesURLs, let facing,
+          let held = registered[resource.kind]?[resource.id], held.addressing.isAddressed,
+          rejected[resource.kind]?[resource.id] == nil
+    else { return false }
+    return held.addressing.endpoint != facing
+  }
+
+  /// Posts the resource with its URLs at the endpoint of the connection's local address, the
+  /// address the registry reaches the node at; as the node describes them if none is there.
+  private func post(
+    _ resource: NMOSResource,
+    among endpoints: [NMOSNodeResource.Endpoint],
+    to registry: NMOSRegistry,
+    isRetry: Bool = false
+  ) async throws {
+    guard let httpClient else { throw RegistryFailure(description: "no HTTP client") }
     let kind = resource.kind
-    let body = try NMOSJSONCoding.encoder.encode(RegistrationRequest(type: kind.rawValue, data: resource))
     let asked = epoch
-    let response = try await send(.POST, registry.url("resource"), body: body)
+    let madeFor = Mutex(Addressing())
+    let response = try await httpClient.send(.POST, registry.url("resource")) { localAddress in
+      let endpoint = kind.carriesURLs ? endpoints.endpoint(sendingFrom: localAddress) : nil
+      madeFor.withLock { $0 = Addressing(isAddressed: localAddress != nil, endpoint: endpoint) }
+      let rehosted = endpoint.map { resource.rehosted(to: $0, among: endpoints) } ?? resource
+      let request = RegistrationRequest(type: kind.rawValue, data: rehosted)
+      return try NMOSJSONCoding.encoder.encode(request)
+    }
+    record(response.localAddress, reaching: registry)
     // the registry lost the node while this was asked, so the answer says nothing now
     guard epoch == asked, current == registry else { return }
     switch response.status {
@@ -297,9 +362,11 @@ actor NMOSNodeRegistration {
       // a record from before a restart, whose children may be stale: clear it and start again
       logger.info("NMOS: the registry already held this node; registering afresh")
       try await delete(.node, id: resource.id, from: registry)
-      try await post(resource, to: registry, isRetry: true)
+      try await post(resource, among: endpoints, to: registry, isRetry: true)
     case 200, 201:
-      registered[kind, default: [:]][resource.id] = resource.version
+      let addressing = madeFor.withLock { $0 }
+      let version = RegisteredVersion(version: resource.version, addressing: addressing)
+      registered[kind, default: [:]][resource.id] = version
       rejected[kind]?[resource.id] = nil
       if kind == .node {
         if lastHeartbeat == nil { lastHeartbeat = clock.now }
@@ -308,7 +375,7 @@ actor NMOSNodeRegistration {
     case 409 where !isRetry:
       // held at another API version, where it must be unregistered before it can be here
       try await unregister(at: response.headers["location"], from: registry)
-      try await post(resource, to: registry, isRetry: true)
+      try await post(resource, among: endpoints, to: registry, isRetry: true)
     case 400..<500:
       // the registry will not take this; offering it again unchanged could not succeed
       rejected[kind, default: [:]][resource.id] = resource.version
@@ -321,8 +388,20 @@ actor NMOSNodeRegistration {
     }
   }
 
+  /// Records the local address a request to the registry was sent from. A change of address
+  /// wakes the loop, as the URLs registered at the old one move to the new.
+  private func record(_ localAddress: HTTPRequest.Address?, reaching registry: NMOSRegistry) {
+    guard current == registry, let host = localAddress?.ipAddress?.host, host != facingHost else {
+      return
+    }
+    let isChange = facingHost != nil
+    facingHost = host
+    if isChange { signal?.yield() }
+  }
+
   private func delete(_ kind: NMOSResourceKind, id: NMOSID, from registry: NMOSRegistry) async throws {
-    let response = try await send(.DELETE, registry.url("resource/\(kind.rawValue)s/\(id)"))
+    let url = registry.url("resource/\(kind.rawValue)s/\(id)")
+    let response = try await send(.DELETE, url, to: registry)
     switch response.status {
     case 409:
       try await unregister(at: response.headers["location"], from: registry)
@@ -344,14 +423,14 @@ actor NMOSNodeRegistration {
   private func unregister(at location: String?, from registry: NMOSRegistry) async throws {
     guard let location, let path = URL(string: location)?.path, !path.isEmpty,
           let url = URL(string: path, relativeTo: registry.url) else { return }
-    let response = try await send(.DELETE, url)
+    let response = try await send(.DELETE, url, to: registry)
     guard response.status < 500 else {
       throw RegistryFailure(description: "\(response.status) removing \(location)")
     }
   }
 
   private func heartbeat(_ registry: NMOSRegistry, node: NMOSID) async throws {
-    let response = try await send(.POST, registry.url("health/nodes/\(node)"))
+    let response = try await send(.POST, registry.url("health/nodes/\(node)"), to: registry)
     switch response.status {
     case 200:
       lastHeartbeat = clock.now
@@ -417,9 +496,17 @@ actor NMOSNodeRegistration {
     return false
   }
 
-  private func send(_ method: HTTPMethod, _ url: URL, body: Data? = nil) async throws -> NMOSHTTPClientResponse {
+  /// A request without a body. Its connection's local address is recorded: a heartbeat's
+  /// finds the registry reaching the node at another address.
+  private func send(
+    _ method: HTTPMethod,
+    _ url: URL,
+    to registry: NMOSRegistry
+  ) async throws -> NMOSHTTPClientResponse {
     guard let httpClient else { throw RegistryFailure(description: "no HTTP client") }
-    return try await httpClient.send(method, url, body: body)
+    let response = try await httpClient.send(method, url, body: nil)
+    record(response.localAddress, reaching: registry)
+    return response
   }
 
   /// Controlled unregistration: children before the parents they refer to, then the node.

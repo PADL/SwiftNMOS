@@ -106,6 +106,16 @@ public actor NMOSResourceStore {
     return true
   }
 
+  /// Gives the resource a new version with nothing else changed, as when its URLs are
+  /// written for another reader. Returns it, or nil if there is none.
+  func renewVersion(_ kind: NMOSResourceKind, id: NMOSID) -> NMOSResource? {
+    guard var resource = resources[kind]?[id] else { return nil }
+    resource.version = nextVersion()
+    resources[kind]?[id] = resource
+    notify(.init(kind: kind, id: id, change: .modified))
+    return resource
+  }
+
   // MARK: Subscriptions
 
   /// Makes `setSubscription` the only way a sender's or receiver's `subscription` changes
