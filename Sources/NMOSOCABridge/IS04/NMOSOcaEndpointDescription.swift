@@ -73,6 +73,13 @@ extension NMOSOcaEndpoint {
     application.label.isEmpty ? application.role : application.label
   }
 
+  /// The description of the endpoint's resources a host that gives none of its own gets:
+  /// the application's name, the endpoint's direction and its number ("AES67 output 1001").
+  @OcaDevice
+  public var applicationDescription: String {
+    "\(applicationName) \(isSender ? "output" : "input") \(endpoint.idInternal)"
+  }
+
   /// One entry for each channel of the stream, labelled by the port it is mapped to.
   /// IS-04 has no source without a channel, so a stream that gives no count has one.
   @OcaDevice
@@ -108,6 +115,11 @@ extension NMOSOcaBridge {
     return Int(mediaType.dropFirst("audio/L".count))
   }
 
+  /// The `description` of the endpoint's resources: the host's, else the application's.
+  private func resourceDescription(for endpoint: NMOSOcaEndpoint) -> String {
+    endpointDescription?(endpoint) ?? endpoint.applicationDescription
+  }
+
   private func bindings(
     of endpoint: NMOSOcaEndpoint,
     adaptation: any NMOSOcaTransportAdaptation,
@@ -127,7 +139,7 @@ extension NMOSOcaBridge {
     let flowID = await adaptation.id(.flow, of: endpoint, in: ids)
     let senderID = await adaptation.id(.sender, of: endpoint, in: ids)
     let label = endpoint.label
-    let description = "\(endpoint.applicationName) output \(endpoint.endpoint.idInternal)"
+    let description = resourceDescription(for: endpoint)
     let mediaType = endpoint.mediaTypes[0]
     let transport = await adaptation.transport(of: endpoint)
     let isActive = await adaptation.isActive(endpoint)
@@ -167,7 +179,7 @@ extension NMOSOcaBridge {
     return await NMOSReceiverResource(
       id: receiverID,
       label: endpoint.label,
-      description: "\(endpoint.applicationName) input \(endpoint.endpoint.idInternal)",
+      description: resourceDescription(for: endpoint),
       deviceID: context.ids.device,
       transport: adaptation.transport(of: endpoint),
       interfaceBindings: bindings(of: endpoint, adaptation: adaptation, context: context),
