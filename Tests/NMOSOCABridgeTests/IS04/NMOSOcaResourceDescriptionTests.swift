@@ -247,6 +247,37 @@ final class NMOSOcaResourceDescriptionTests: XCTestCase {
     XCTAssertEqual(source.deviceID, ids.device)
   }
 
+  /// A host's description replaces the application's for every resource of the endpoint it
+  /// describes; where it gives none, the application's stands. Labels are the endpoints'.
+  @OcaDevice
+  func testAHostDescribesTheResourcesOfTheEndpointsItNames() async throws {
+    let transports = try await TestTransports()
+    let store = NMOSResourceStore()
+    let bridge = NMOSOcaBridge(
+      store: store, endpointDescription: { $0.isSender ? "Desk : \($0.endpoint.idInternal)" : nil }
+    ) { host() }
+    await bridge.describe()
+    let ids = NMOSOcaResourceIDs(seed: host().seed)
+
+    let senderID = await TestDevice.id(.sender, transports.aes67, 1001, in: ids)
+    let senders = await store.senders
+    let sender = try XCTUnwrap(senders.first { $0.id == senderID })
+    XCTAssertEqual(sender.label, "Program")
+    XCTAssertEqual(sender.description, "Desk : 1001")
+    let flows = await store.flows
+    let flow = try XCTUnwrap(flows.first { $0.id == sender.flowID })
+    XCTAssertEqual(flow.description, "Desk : 1001")
+    let sources = await store.sources
+    let source = try XCTUnwrap(sources.first { $0.id == flow.sourceID })
+    XCTAssertEqual(source.description, "Desk : 1001")
+
+    let receiverID = await TestDevice.id(.receiver, transports.aes67, 1, in: ids)
+    let receivers = await store.receivers
+    let receiver = try XCTUnwrap(receivers.first { $0.id == receiverID })
+    XCTAssertEqual(receiver.label, "Receiver 1")
+    XCTAssertEqual(receiver.description, "AES67 input 1")
+  }
+
   @OcaDevice
   func testDescribesAReceiverWithWhatItAccepts() async throws {
     let transports = try await TestTransports()
@@ -259,6 +290,7 @@ final class NMOSOcaResourceDescriptionTests: XCTestCase {
     let receiverID = await TestDevice.id(.receiver, transports.aes67, 1, in: ids)
     let receiver = try XCTUnwrap(receivers.first { $0.id == receiverID })
     XCTAssertEqual(receiver.label, "Receiver 1")
+    XCTAssertEqual(receiver.description, "AES67 input 1")
     // a receiver takes unicast or multicast, so it gives no subclassification
     XCTAssertEqual(receiver.transport, "urn:x-nmos:transport:rtp")
     XCTAssertEqual(receiver.caps.mediaTypes, ["audio/L24", "audio/L16"])

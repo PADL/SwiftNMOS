@@ -63,6 +63,9 @@ struct NMOSOcaDescribedEndpoint {
 @OcaDevice
 public final class NMOSOcaBridge: Sendable {
   public typealias HostProvider = @Sendable () async -> NMOSOcaHost
+  /// The IS-04 `description` of an endpoint's resources (a sender with its flow and source,
+  /// or a receiver); nil for the endpoint's `applicationDescription`.
+  public typealias DescriptionProvider = @OcaDevice @Sendable (NMOSOcaEndpoint) -> String?
 
   let device: OcaDevice
   private let store: NMOSResourceStore
@@ -72,6 +75,7 @@ public final class NMOSOcaBridge: Sendable {
   let adaptations: NMOSOcaAdaptations
   let controls: [NMOSControl]
   private let host: HostProvider
+  let endpointDescription: DescriptionProvider?
   /// The describe in progress, and whether one was asked for meanwhile, which it then runs
   /// once more before finishing.
   private var describing: Task<Void, Never>?
@@ -109,6 +113,9 @@ public final class NMOSOcaBridge: Sendable {
   /// `controls` are the control APIs the node serves, which the device then lists: by
   /// default the Connection API and the control protocol this bridge provides for.
   /// `labels` keeps the user labels IS-12 sets on objects that have none of their own.
+  /// `endpointDescription` describes each sender's and receiver's resources; without one,
+  /// or where it gives nil, they are described by `NMOSOcaEndpoint.applicationDescription`.
+  /// What it reads that the bridge does not observe, the host follows with `describe()`.
   public nonisolated init(
     store: NMOSResourceStore,
     device: OcaDevice = .shared,
@@ -116,6 +123,7 @@ public final class NMOSOcaBridge: Sendable {
     controls: [NMOSControl] = NMOSConnectionAPI.controls + [NcControlProtocol.control],
     labels: any NMOSOcaLabelStore = NMOSOcaMemoryLabelStore(),
     logger: Logger = Logger(label: "com.padl.NMOSOCABridge"),
+    endpointDescription: DescriptionProvider? = nil,
     host: @escaping HostProvider
   ) {
     self.store = store
@@ -124,6 +132,7 @@ public final class NMOSOcaBridge: Sendable {
     self.controls = controls
     self.labels = labels
     self.logger = logger
+    self.endpointDescription = endpointDescription
     self.host = host
     walker = NMOSOcaEndpointWalker(device: device, adaptations: adaptations, logger: logger)
   }
