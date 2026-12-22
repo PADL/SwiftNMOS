@@ -136,7 +136,7 @@ final class NMOSOcaObserver {
 
   private func controller() async -> NMOSOcaControlController {
     if let controller { return controller }
-    let controller = NMOSOcaControlController(description: "nmos/bridge", flags: []) {
+    let controller = NMOSOcaControlController(description: "nmos/bridge", flags: .isInternal) {
       [weak self] objectNumber, property in
       await self?.changed(property, of: objectNumber)
     }
