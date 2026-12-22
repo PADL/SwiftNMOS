@@ -17,7 +17,7 @@
 import Foundation
 import NMOS
 import NMOSOCABridge
-import SwiftOCA
+@testable import SwiftOCA
 import SwiftOCADevice
 import Synchronization
 import XCTest
@@ -148,6 +148,31 @@ final class NMOSOcaEndpointWalkerTests: XCTestCase {
     try application.update(endpoint: labelled)
     let settled = try await changes.settle()
     XCTAssertGreaterThan(settled, initial + 1)
+  }
+
+  /// What changes while a controller has the device's notifications disabled is still reported.
+  @OcaDevice
+  func testReportsChangesWhileNotificationsAreDisabled() async throws {
+    let manager = try await TestDevice.networkManager()
+    let application = try await TestDevice.makeApplication("AES67")
+    manager.networkApplications = [application]
+    let walker = NMOSOcaEndpointWalker()
+    let changes = ChangeCounter(walker.changes())
+
+    let endpoint = try await OcaLocalDeviceEndpoint(device: OcaDevice.shared)
+    let serving = Task { try? await endpoint.run() }
+    defer { serving.cancel() }
+    let connection = await OcaLocalConnection(endpoint)
+    try await connection.connect()
+    let resolved = try await connection.resolve(objectOfUnknownClass: OcaSubscriptionManagerONo)
+    let subscriptions = try XCTUnwrap(resolved as? SwiftOCA.OcaSubscriptionManager)
+    let initial = try await changes.settle()
+    try await subscriptions.disableNotifications()
+    application.insert(endpoint: OcaMediaStreamEndpoint(idInternal: 1, direction: .input))
+    let reported = try await changes.hasReported(since: initial)
+    try await subscriptions.reEnableNotifications()
+    XCTAssertTrue(reported)
+    try await connection.disconnect()
   }
 
   @OcaDevice
