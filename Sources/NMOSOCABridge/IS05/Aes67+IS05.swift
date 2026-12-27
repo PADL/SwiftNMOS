@@ -349,10 +349,14 @@ extension NMOSOcaRTPAdaptation {
 
   /// One octet of a dotted-quad IPv4 address, without leading zeros.
   private static let octetPattern = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-  /// An IPv4 address outside 0.0.0.0/8, which names no destination (RFC 1122 §3.2.1.3).
-  private static let ipv4Pattern = "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?)(\\.\(octetPattern)){3}$"
-  /// An IPv4 multicast group, 224.0.0.0/4 (RFC 5771).
-  private static let multicastPattern = "^2(2[4-9]|3[0-9])(\\.\(octetPattern)){3}$"
+  /// A dotted-quad IPv4 address whose first octet `first` matches.
+  private static func addressPattern(first: String) -> String { "^\(first)(\\.\(octetPattern)){3}$" }
+  /// Unicast, 1.0.0.0 to 223.255.255.255: not 0.0.0.0/8 (RFC 1122 §3.2.1.3) or 224.0.0.0/3.
+  private static let unicastPattern = addressPattern(first: "(22[0-3]|2[01][0-9]|1[0-9]{2}|[1-9][0-9]?)")
+  /// A multicast group, 224.0.0.0/4 (RFC 5771).
+  private static let multicastPattern = addressPattern(first: "(22[4-9]|23[0-9])")
+  /// Either, without the reserved 240.0.0.0/4 (RFC 1112 §4).
+  private static let castPattern = addressPattern(first: "(23[0-9]|2[0-2][0-9]|1[0-9]{2}|[1-9][0-9]?)")
 
   /// Where a sender sends: IS-05 `destination_ip` and `destination_port`.
   private struct Destination: Equatable {
@@ -361,12 +365,16 @@ extension NMOSOcaRTPAdaptation {
   }
 
   /// The pattern a settable `destination_ip` of the sender must match, nil where it is fixed:
-  /// any IPv4 address if its Aes67StreamTransmissionCapabilities (AES70-21) has UnicastCapable,
-  /// a multicast group if MulticastCapable alone. An endpoint that reports neither is fixed.
+  /// the IPv4 unicast addresses, multicast groups, or both, as its AES70-21
+  /// Aes67StreamTransmissionCapabilities has UnicastCapable and MulticastCapable; neither is fixed.
   private func destinationPattern(for endpoint: NMOSOcaEndpoint) -> String? {
     guard endpoint.isSender, let capabilities = adaptationData(of: endpoint)?.transmissionCapabilities else { return nil }
-    if capabilities.contains(.unicastCapable) { return Self.ipv4Pattern }
-    return capabilities.contains(.multicastCapable) ? Self.multicastPattern : nil
+    switch (capabilities.contains(.unicastCapable), capabilities.contains(.multicastCapable)) {
+    case (true, true): return Self.castPattern
+    case (true, false): return Self.unicastPattern
+    case (false, true): return Self.multicastPattern
+    case (false, false): return nil
+    }
   }
 
   /// An AES67 sender whose adaptation data advertises a cast mode may be given a new
@@ -416,19 +424,20 @@ extension NMOSOcaRTPAdaptation {
     )
   }
 
-  /// Points the sender at `destination` with SetEndpointAdaptationData, as AES70-21
-  /// Aes67EndpointAdaptationData IPParameters on the endpoint's first network assignment, with
-  /// the payload type it has; TTL 0 leaves the device's own.
+  /// Points the sender at `destination` with SetEndpointAdaptationData: its own AES70-21
+  /// Aes67EndpointAdaptationData with the first IPParameters' destination changed (one on its
+  /// first network assignment if it has none) and no ActiveSDP, which ConfigureEndpointFromSDP sets.
   private func setDestination(_ endpoint: NMOSOcaEndpoint, _ destination: Destination) async throws {
     let current = endpoint.refreshed
-    let data = Aes67EndpointAdaptationData(
-      ipParameters: [.init(
-        networkAssignmentID: current.endpoint.networkAssignmentIDs.first ?? 0,
-        destinationAddress: destination.address,
-        destinationPort: UInt16(clamping: destination.port)
-      )],
-      payloadType: adaptationData(of: current)?.payloadType ?? 0
-    )
+    guard var data = adaptationData(of: current) else {
+      throw NMOSConnectionError.failed("The sender's adaptation data could not be read")
+    }
+    if data.ipParameters.isEmpty {
+      data.ipParameters = [.init(networkAssignmentID: current.endpoint.networkAssignmentIDs.first ?? 0)]
+    }
+    data.ipParameters[0].destinationAddress = destination.address
+    data.ipParameters[0].destinationPort = UInt16(clamping: destination.port)
+    (data.activeSDP, data.mediaIDType, data.mediaID) = ("", .none, "")
     do {
       try await endpoint.application.setEndpointAdaptationData(
         endpointID: endpoint.endpoint.idInternal,

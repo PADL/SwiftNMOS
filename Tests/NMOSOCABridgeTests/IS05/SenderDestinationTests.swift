@@ -31,9 +31,28 @@ final class SenderDestinationTests: XCTestCase {
   t=0 0\r\nm=audio 5004 RTP/AVP 96\r\na=rtpmap:96 L24/48000/8\r\na=sendonly\r\na=ptime:1\r\n
   """
 
-  private static let unicastPattern =
-    "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]?)(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
-  private static let multicastPattern = "^2(2[4-9]|3[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+  private static let octet = "(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+  private static let castPattern = "^(23[0-9]|2[0-2][0-9]|1[0-9]{2}|[1-9][0-9]?)" + octet
+  private static let unicastPattern = "^(22[0-3]|2[01][0-9]|1[0-9]{2}|[1-9][0-9]?)" + octet
+  private static let multicastPattern = "^(22[4-9]|23[0-9])" + octet
+
+  /// The adaptation data of a sender to `address`:`port` on network assignment 1, as the
+  /// media bridge reports it.
+  private static func adaptationData(
+    _ address: String = "239.0.0.1",
+    port: OcaUint16 = 5004,
+    sdp: OcaSDPString = multicast,
+    capabilities: Aes67StreamTransmissionCapabilities = [.unicastCapable, .multicastCapable]
+  ) -> Aes67EndpointAdaptationData {
+    Aes67EndpointAdaptationData(
+      ipParameters: [.init(
+        networkAssignmentID: 1, sourceAddress: "192.168.1.1", destinationAddress: address, timeToLive: 32,
+        destinationPort: port
+      )],
+      payloadType: 96, remoteControlType: Aes67RemoteControlType.none, transmissionCapabilities: capabilities,
+      activeSDP: sdp
+    )
+  }
 
   /// A running sender to 239.0.0.1:5004 on network assignment 1, with payload type 96.
   @OcaDevice
@@ -50,9 +69,7 @@ final class SenderDestinationTests: XCTestCase {
       idInternal: 1001, direction: .output, userLabel: "Tx 1", networkAssignmentIDs: [1]
     ), status: .init(state: .running))
     var endpoint = try application.endpoint(1001)
-    endpoint.adaptationData = try Aes67EndpointAdaptationData(
-      payloadType: 96, transmissionCapabilities: capabilities, activeSDP: Self.multicast
-    ).blob
+    endpoint.adaptationData = try Self.adaptationData(capabilities: capabilities).blob
     try application.update(endpoint: endpoint)
     return application
   }
@@ -85,16 +102,32 @@ final class SenderDestinationTests: XCTestCase {
     let constraints = try await stack.send(.GET, "\(path)/constraints")
     XCTAssertEqual(constraints.json, [[
       "source_ip": ["enum": ["192.168.1.1"]], "source_port": ["enum": [5004]], "rtp_enabled": ["enum": [true]],
-      "destination_ip": ["pattern": .string(Self.unicastPattern)], "destination_port": [:],
+      "destination_ip": ["pattern": .string(Self.castPattern)], "destination_port": [:],
     ]])
     // IS-05 sender_transport_params_rtp: an IPv4 or IPv6 address, or `auto`
     let unparsable = try await patch(stack, path, ["transport_params": [["destination_ip": "not-an-address"]]])
     XCTAssertEqual(unparsable, .badRequest)
     let ipv6 = try await patch(stack, path, ["transport_params": [["destination_ip": "2001:db8::1"]]])
     XCTAssertEqual(ipv6, .badRequest)
-    let unspecified = try await patch(stack, path, ["transport_params": [["destination_ip": "0.0.0.0"]]])
-    XCTAssertEqual(unspecified, .badRequest)
+    for address in ["0.0.0.0", "240.0.0.1", "255.255.255.255"] {
+      let refused = try await patch(stack, path, ["transport_params": [["destination_ip": .string(address)]]])
+      XCTAssertEqual(refused, .badRequest, address)
+    }
     XCTAssertTrue(application.adaptations.isEmpty)
+  }
+
+  @OcaDevice
+  func testAUnicastOnlySenderIsGivenOnlyAUnicastAddress() async throws {
+    let application = try await makeApplication([.unicastCapable])
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let constraints = try await stack.send(.GET, "\(path)/constraints")
+    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], ["pattern": .string(Self.unicastPattern)])
+    let group = try await patch(stack, path, ["transport_params": [["destination_ip": "239.1.2.3"]]])
+    XCTAssertEqual(group, .badRequest)
+    let unicast = try await patch(stack, path, ["transport_params": [["destination_ip": "192.168.1.30"]]])
+    XCTAssertEqual(unicast, .ok)
+    XCTAssertEqual(try destinations(application), ["192.168.1.30:5004"])
   }
 
   @OcaDevice
@@ -124,8 +157,8 @@ final class SenderDestinationTests: XCTestCase {
     XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_port"], ["enum": [5004]])
   }
 
-  /// A new destination is set on the endpoint's network assignment with the payload type it
-  /// has, which leaves it Ready, then started with ConnectAndStart.
+  /// A new destination is set in the endpoint's own adaptation data, without the ActiveSDP,
+  /// which leaves it Ready, then started with ConnectAndStart.
   @OcaDevice
   func testANewDestinationIsSetAndStarted() async throws {
     let application = try await makeApplication()
@@ -135,10 +168,7 @@ final class SenderDestinationTests: XCTestCase {
       "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30", "destination_port": 5006]],
     ])
     XCTAssertEqual(status, .ok)
-    let expected = try Aes67EndpointAdaptationData(
-      ipParameters: [.init(networkAssignmentID: 1, destinationAddress: "192.168.1.30", destinationPort: 5006)],
-      payloadType: 96
-    ).blob
+    let expected = try Self.adaptationData("192.168.1.30", port: 5006, sdp: "").blob
     XCTAssertEqual(application.adaptations.map(\.data), [expected])
     XCTAssertEqual(application.adaptations.map(\.id), [1001])
     XCTAssertEqual(application.commands.map(\.command), [.connectAndStart])
@@ -147,6 +177,21 @@ final class SenderDestinationTests: XCTestCase {
     XCTAssertEqual(active.json?["master_enable"], true)
     XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "192.168.1.30")
     XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["destination_port"], 5006)
+  }
+
+  /// A sender that reports no source port of its own sends from its destination port, so a
+  /// `source_port` staged `auto` with a new port reads back as that port.
+  @OcaDevice
+  func testASourcePortStagedAutoFollowsTheNewPort() async throws {
+    let application = try await makeApplication()
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let status = try await patch(stack, path, [
+      "transport_params": [["destination_port": 5006, "source_port": "auto"]],
+    ])
+    XCTAssertEqual(status, .ok)
+    let active = try await stack.send(.GET, "\(path)/active")
+    XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["source_port"], 5006)
   }
 
   /// `auto` keeps the destination the sender has: a new port alone moves only the port.

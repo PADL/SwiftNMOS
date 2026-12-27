@@ -106,15 +106,19 @@ follows that change too.
 
 An AES67 sender whose adaptation data advertises a cast mode (AES70-21
 `Aes67StreamTransmissionCapabilities`) has a settable `destination_ip` and
-`destination_port`; its other parameters stay fixed. With UnicastCapable `destination_ip`
-may be any IPv4 address, with MulticastCapable alone only a multicast group (224.0.0.0/4);
-the constraint's `pattern` says which. A sender that reports neither keeps its destination
+`destination_port`; its other parameters stay fixed. `destination_ip` may be an IPv4
+unicast address (1.0.0.0 to 223.255.255.255) with UnicastCapable, a multicast group
+(224.0.0.0/4) with MulticastCapable, or either with both; the constraint's `pattern` says
+which. A sender that reports neither keeps its destination
 fixed. `auto` keeps the address or port the sender has, as a bridge output has no pool of
-its own to choose from.
+its own to choose from. A sender that reports no source port of its own sends from its
+destination port, so `source_port` follows a new `destination_port` only if it is staged
+`auto` with it; otherwise `/staged` and `/active` keep the value staged before.
 
-A changed destination is set with `SetEndpointAdaptationData`: the first `IPParameters` of
-the adaptation data, on the endpoint's first network assignment, with the payload type it
-has and TTL 0, which leaves the device's. ConnectAndStart then starts it if
+A changed destination is set with `SetEndpointAdaptationData`: the endpoint's own adaptation
+data with the first `IPParameters`' destination changed (one on its first network assignment
+if it has none) and no `ActiveSDP`, which only `ConfigureEndpointFromSDP` sets. If the
+adaptation data cannot be read, the activation fails (500). ConnectAndStart then starts it if
 `master_enable` is true (a device such as the media bridge leaves a moved output Ready), and
 if it is false a sender that was enabled is stopped with StopAndDisconnect first. An
 activation that changes neither address nor port sends nothing but a change of
