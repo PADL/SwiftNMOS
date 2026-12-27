@@ -28,7 +28,8 @@ import XCTest
 /// leaves it NotReady. Configuring a running endpoint with the description it runs keeps it
 /// running, as devices do; one that stops a running endpoint counts an interruption. A
 /// `lateStatus` one reports a command's status only after a moment. Senders accept commands
-/// if `sendersStart`.
+/// if `sendersStart`. SetEndpointAdaptationData points a sender at its first IP parameters'
+/// destination and leaves it Ready, unless it runs there already, as the media bridge does.
 final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
   var configured = [(
     id: OcaMediaStreamEndpointID,
@@ -45,6 +46,8 @@ final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplicati
   var lateStatus = false
   var interruptions = 0
   var sendersStart = false
+  var adaptations = [(id: OcaMediaStreamEndpointID, data: OcaAdaptationData)]()
+  var adaptationRefusal: OcaStatus?
 
   override func configureEndpointFromSDP(
     endpointID id: OcaMediaStreamEndpointID,
@@ -94,6 +97,27 @@ final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplicati
       try await Task.sleep(for: .milliseconds(200))
       self.update(endpointID: id, status: status)
     }
+  }
+
+  override func setEndpointAdaptationData(
+    endpointID id: OcaMediaStreamEndpointID,
+    data: OcaAdaptationData,
+    from controller: any OcaController
+  ) async throws {
+    if let adaptationRefusal { throw Ocp1Error.status(adaptationRefusal) }
+    adaptations.append((id, data))
+    let current = try endpoint(id).adaptationData.decode(Aes67EndpointAdaptationData.self)
+    guard let ip = try data.decode(Aes67EndpointAdaptationData.self).ipParameters.first,
+          var sdp = MediaStreamSDP(sdpString: current.activeSDP)
+    else { throw Ocp1Error.status(.parameterError) }
+    let port = ip.destinationPort == 0 ? 5004 : ip.destinationPort
+    let running = endpointStatuses[id]?.state == .running
+    if sdp.destinationAddress == ip.destinationAddress, sdp.destinationPort == port, running { return }
+    sdp.destinationAddress = ip.destinationAddress
+    sdp.destinationPort = port
+    try setActiveSDP(sdp.sdpString, endpoint: id)
+    if running { interruptions += 1 }
+    update(endpointID: id, status: .init(state: .ready))
   }
 
   /// What the device would do on being patched by another controller.

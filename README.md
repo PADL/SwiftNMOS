@@ -65,12 +65,13 @@ MS-05-02 v1.0.
 ### Enabling and disabling senders
 
 A sender's stream is set up outside NMOS, so its transport parameters are fixed by its
-constraints. IS-05 `master_enable` enables and disables it with the AES70 method
-`ApplyEndpointCommand`: ConnectAndStart and StopAndDisconnect (AES70-21 Annex F). Stop
-alone would leave the endpoint Connected, still announced (SAP) and reserved (SRP) while
-sending nothing, and IS-05 "inactive" means neither. An IEEE 1722 talker is the exception:
-it is started and stopped with Start and Stop, which an AES70-22 entity sends as
-START_STREAMING and STOP_STREAMING, as the talker holds no connection of its own.
+constraints, an AES67 sender's destination apart (below). IS-05 `master_enable` enables
+and disables it with the AES70 method `ApplyEndpointCommand`: ConnectAndStart and
+StopAndDisconnect (AES70-21 Annex F). Stop alone would leave the endpoint Connected, still
+announced (SAP) and reserved (SRP) while sending nothing, and IS-05 "inactive" means
+neither. An IEEE 1722 talker is the exception: it is started and stopped with Start and
+Stop, which an AES70-22 entity sends as START_STREAMING and STOP_STREAMING, as the talker
+holds no connection of its own.
 `/active` reads the endpoint's state in `EndpointStatuses`:
 
 - An IEEE 1722 or Dante sender is disabled while Connected, where Stop leaves a talker
@@ -100,6 +101,26 @@ another controller reaches `/active` at once, and IS-04 the next time the device
 described. An RTP application is the exception: an AES67 application's statuses, and
 those of an application that describes its streams itself, are observed, so IS-04
 follows that change too.
+
+### AES67 sender destinations
+
+An AES67 sender whose adaptation data advertises a cast mode (AES70-21
+`Aes67StreamTransmissionCapabilities`) has a settable `destination_ip` and
+`destination_port`; its other parameters stay fixed. With UnicastCapable `destination_ip`
+may be any IPv4 address, with MulticastCapable alone only a multicast group (224.0.0.0/4);
+the constraint's `pattern` says which. A sender that reports neither keeps its destination
+fixed. `auto` keeps the address or port the sender has, as a bridge output has no pool of
+its own to choose from.
+
+A changed destination is set with `SetEndpointAdaptationData`: the first `IPParameters` of
+the adaptation data, on the endpoint's first network assignment, with the payload type it
+has and TTL 0, which leaves the device's. ConnectAndStart then starts it if
+`master_enable` is true (a device such as the media bridge leaves a moved output Ready), and
+if it is false a sender that was enabled is stopped with StopAndDisconnect first. An
+activation that changes neither address nor port sends nothing but a change of
+`master_enable`, so the stream runs on. A refused destination
+fails the activation as the device's status says (ParameterError 400, Locked 423); a start
+refused after it puts the sender back at the destination it had, running if it was.
 
 ### Activating RTP receivers
 
