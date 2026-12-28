@@ -109,9 +109,10 @@ An AES67 sender whose adaptation data advertises a cast mode (AES70-21
 `destination_port`; its other parameters stay fixed. IS-05 constraints are advisory, so
 `destination_ip` carries none; a PATCH parses it (`inet_pton`) and refuses (400) an address
 the sender cannot send to: a group without MulticastCapable, a unicast address without
-UnicastCapable (multicast is 224.0.0.0/4 or ff00::/8), the unspecified address, or an IPv6
-address, which the SDP an AES67 sender describes (`IN IP4`) cannot carry yet. A sender
-that reports neither capability keeps its destination fixed. `auto` keeps the address or
+UnicastCapable (multicast is 224.0.0.0/4 or ff00::/8), the unspecified or a loopback
+address, or an IPv6 address, which the SDP an AES67 sender describes (`IN IP4`) cannot
+carry yet; the address the sender already sends to always passes. A sender that reports
+neither capability keeps its destination fixed. `auto` keeps the address or
 port the sender has, as a bridge output has no pool of its own to choose from. A sender
 that reports no source port of its own sends from its destination port, so `source_port`
 follows a new `destination_port` only if it is staged `auto` with it; otherwise `/staged`

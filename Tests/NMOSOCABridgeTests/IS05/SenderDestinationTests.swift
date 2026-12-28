@@ -112,7 +112,7 @@ final class SenderDestinationTests: XCTestCase {
       "source_ip": ["enum": ["192.168.1.1"]], "source_port": ["enum": [5004]], "rtp_enabled": ["enum": [true]],
       "destination_ip": [:], "destination_port": [:],
     ]])
-    for address in ["not-an-address", "1.2.3", "300.1.1.1", "::g", "0.0.0.0", "2001:db8::1", "ff3e::1"] {
+    for address in ["not-an-address", "1.2.3", "300.1.1.1", "::g", "0.0.0.0", "127.0.0.1", "::1", "2001:db8::1", "ff3e::1"] {
       let refused = try await stage(stack, path, .string(address))
       XCTAssertEqual(refused, .badRequest, address)
     }

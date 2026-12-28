@@ -153,6 +153,11 @@ public extension NMOSOcaTransportAdaptation {
   }
 
   func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
+    try await fixedConstraints(of: endpoint)
+  }
+
+  /// Each of the endpoint's transport parameters fixed at what it is now.
+  func fixedConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
     try await active(of: endpoint).transportParameters.map { $0.mapValues { .fixed($0) } }
   }
 
@@ -180,8 +185,14 @@ public extension NMOSOcaTransportAdaptation {
   /// The parameters are fixed by the constraints, so only the enablement can change; an
   /// unchanged one is not sent.
   func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
-    guard try await staged.masterEnable != active(of: endpoint).masterEnable else { return }
-    try await enableSender(endpoint, staged.masterEnable)
+    try await enableSender(endpoint, staged.masterEnable, from: active(of: endpoint))
+  }
+
+  /// Enables or disables a sending endpoint whose state is `current` as `enabled` says, sending
+  /// nothing when it is so already.
+  func enableSender(_ endpoint: NMOSOcaEndpoint, _ enabled: Bool, from current: NMOSConnectionState) async throws {
+    guard enabled != current.masterEnable else { return }
+    try await enableSender(endpoint, enabled)
   }
 
   /// Enables a sending endpoint with ApplyEndpointCommand ConnectAndStart and disables it with

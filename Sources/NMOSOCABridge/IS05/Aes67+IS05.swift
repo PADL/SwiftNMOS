@@ -287,7 +287,7 @@ extension NMOSOcaRTPAdaptation {
       sdp.destinationAddress = multicast
     } else if sdp.isMulticast || original == nil {
       // unicast: the stream is addressed to this receiver
-      var interface = parameters["interface_ip"]?.nonEmptyString.flatMap { $0 == "auto" ? nil : $0 }
+      var interface = parameters["interface_ip"]?.explicitString
       if interface == nil { interface = await endpoint.interfaceAddresses.first }
       guard let interface else {
         throw NMOSConnectionError.invalid("A unicast stream needs an `interface_ip` to be received on")
@@ -352,28 +352,19 @@ extension NMOSOcaRTPAdaptation {
   /// connections only (RFC 8866 Section 5.7), so an IPv6 destination is refused until it does.
   private static let senderFamilies: Set<sa_family_t> = [sa_family_t(AF_INET)]
 
-  /// The cast modes a sender's AES70-21 Aes67StreamTransmissionCapabilities advertise.
-  private struct CastModes {
-    var unicast: Bool
-    var multicast: Bool
-  }
-
   /// Where a sender sends: IS-05 `destination_ip` and `destination_port`.
   private struct Destination: Equatable {
     var address: String
     var port: Int64
   }
 
-  /// The cast modes of a sender whose `destination_ip` is settable, nil where it is fixed: it
-  /// advertises UnicastCapable, MulticastCapable or both.
-  private func castModes(for endpoint: NMOSOcaEndpoint) -> CastModes? {
+  /// The AES70-21 Aes67StreamTransmissionCapabilities of a sender whose `destination_ip` is
+  /// settable, nil where it is fixed: it advertises UnicastCapable, MulticastCapable or both.
+  private func castModes(for endpoint: NMOSOcaEndpoint) -> Aes67StreamTransmissionCapabilities? {
     guard endpoint.isSender, let capabilities = adaptationData(of: endpoint)?.transmissionCapabilities else {
       return nil
     }
-    let modes = CastModes(
-      unicast: capabilities.contains(.unicastCapable), multicast: capabilities.contains(.multicastCapable)
-    )
-    return modes.unicast || modes.multicast ? modes : nil
+    return capabilities.isDisjoint(with: [.unicastCapable, .multicastCapable]) ? nil : capabilities
   }
 
   /// An AES67 sender whose adaptation data advertises a cast mode may be given a new
@@ -381,7 +372,7 @@ extension NMOSOcaRTPAdaptation {
   /// parameters are fixed at what they are. IS-05 constraints are advisory, so `destination_ip`
   /// carries none: validate(_:staged:) checks it.
   public func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
-    let fixed = try await active(of: endpoint).transportParameters.map { $0.mapValues { NMOSConstraint.fixed($0) } }
+    let fixed = try await fixedConstraints(of: endpoint)
     guard castModes(for: endpoint) != nil, var leg = fixed.first else { return fixed }
     leg["destination_ip"] = NMOSConstraint()
     leg["destination_port"] = NMOSConstraint()
@@ -398,8 +389,7 @@ extension NMOSOcaRTPAdaptation {
     let previous = Self.destination(in: current, else: nil)
     let wanted = Self.destination(in: staged, else: previous)
     guard castModes(for: endpoint) != nil, wanted != previous else {
-      guard staged.masterEnable != current.masterEnable else { return }
-      return try await enableSender(endpoint, staged.masterEnable)
+      return try await enableSender(endpoint, staged.masterEnable, from: current)
     }
     let stops = !staged.masterEnable && current.masterEnable
     if stops { try await applyEndpointCommand(.stopAndDisconnect, to: endpoint) }
@@ -415,30 +405,31 @@ extension NMOSOcaRTPAdaptation {
   }
 
   /// Refuses a staged `destination_ip` the sender cannot send to (400): not an address, the
-  /// unspecified address, a family it cannot describe, or a unicast address or group its
-  /// TransmissionCapabilities lack. `auto` keeps the address it has.
+  /// unspecified or a loopback address, a family it cannot describe, or a unicast address or
+  /// group its TransmissionCapabilities lack. `auto`, and the address it sends to, pass.
   public func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
     guard let modes = castModes(for: endpoint),
-          let address = staged.transportParameters.first?["destination_ip"]?.nonEmptyString, address != "auto"
+          let address = staged.transportParameters.first?["destination_ip"]?.explicitString,
+          try await address != Self.destination(in: active(of: endpoint), else: nil).address
     else { return }
     try Self.check(address, modes)
   }
 
   /// `address` parsed (inet_pton) and checked against what the sender can send to.
-  private static func check(_ address: String, _ modes: CastModes) throws {
+  private static func check(_ address: String, _ modes: Aes67StreamTransmissionCapabilities) throws {
     let parsed = [AF_INET, AF_INET6].lazy.compactMap {
       try? sockaddr_storage(family: sa_family_t($0), presentationAddress: address)
     }.first
-    guard let parsed, !parsed.isUnspecified else {
+    guard let parsed, !parsed.isUnspecified, !parsed.isLoopback else {
       throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
     }
     guard senderFamilies.contains(parsed.ss_family) else {
       throw NMOSConnectionError.invalid("IPv6 not supported by this sender")
     }
-    if parsed.isMulticast, !modes.multicast {
+    if parsed.isMulticast, !modes.contains(.multicastCapable) {
       throw NMOSConnectionError.invalid("This sender cannot send to a multicast group (no MulticastCapable)")
     }
-    if !parsed.isMulticast, !modes.unicast {
+    if !parsed.isMulticast, !modes.contains(.unicastCapable) {
       throw NMOSConnectionError.invalid("This sender cannot send to a unicast address (no UnicastCapable)")
     }
   }
@@ -446,7 +437,7 @@ extension NMOSOcaRTPAdaptation {
   /// The destination `state` stages, with what `current` has for a parameter it leaves `auto`.
   private static func destination(in state: NMOSConnectionState, else current: Destination?) -> Destination {
     let parameters = state.transportParameters.first ?? [:]
-    let address = parameters["destination_ip"]?.nonEmptyString.flatMap { $0 == "auto" ? nil : $0 }
+    let address = parameters["destination_ip"]?.explicitString
     return Destination(
       address: address ?? current?.address ?? unspecifiedAddress,
       port: parameters["destination_port"]?.integerValue ?? current?.port ?? defaultPort
