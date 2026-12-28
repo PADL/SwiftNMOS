@@ -16,6 +16,7 @@
 
 import Foundation
 import NMOS
+import SocketAddress
 import SwiftOCA
 import SwiftOCADevice
 
@@ -347,16 +348,15 @@ extension NMOSOcaRTPAdaptation {
 
   // MARK: Sender destination
 
-  /// One octet of a dotted-quad IPv4 address, without leading zeros.
-  private static let octetPattern = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-  /// A dotted-quad IPv4 address whose first octet `first` matches.
-  private static func addressPattern(first: String) -> String { "^\(first)(\\.\(octetPattern)){3}$" }
-  /// Unicast, 1.0.0.0 to 223.255.255.255: not 0.0.0.0/8 (RFC 1122 §3.2.1.3) or 224.0.0.0/3.
-  private static let unicastPattern = addressPattern(first: "(22[0-3]|2[01][0-9]|1[0-9]{2}|[1-9][0-9]?)")
-  /// A multicast group, 224.0.0.0/4 (RFC 5771).
-  private static let multicastPattern = addressPattern(first: "(22[4-9]|23[0-9])")
-  /// Either, without the reserved 240.0.0.0/4 (RFC 1112 §4).
-  private static let castPattern = addressPattern(first: "(23[0-9]|2[0-2][0-9]|1[0-9]{2}|[1-9][0-9]?)")
+  /// The address families an AES67 sender can be pointed at: MediaStreamSDP describes `IN IP4`
+  /// connections only (RFC 8866 Section 5.7), so an IPv6 destination is refused until it does.
+  private static let senderFamilies: Set<sa_family_t> = [sa_family_t(AF_INET)]
+
+  /// The cast modes a sender's AES70-21 Aes67StreamTransmissionCapabilities advertise.
+  private struct CastModes {
+    var unicast: Bool
+    var multicast: Bool
+  }
 
   /// Where a sender sends: IS-05 `destination_ip` and `destination_port`.
   private struct Destination: Equatable {
@@ -364,26 +364,26 @@ extension NMOSOcaRTPAdaptation {
     var port: Int64
   }
 
-  /// The pattern a settable `destination_ip` of the sender must match, nil where it is fixed:
-  /// the IPv4 unicast addresses, multicast groups, or both, as its AES70-21
-  /// Aes67StreamTransmissionCapabilities has UnicastCapable and MulticastCapable; neither is fixed.
-  private func destinationPattern(for endpoint: NMOSOcaEndpoint) -> String? {
-    guard endpoint.isSender, let capabilities = adaptationData(of: endpoint)?.transmissionCapabilities else { return nil }
-    switch (capabilities.contains(.unicastCapable), capabilities.contains(.multicastCapable)) {
-    case (true, true): return Self.castPattern
-    case (true, false): return Self.unicastPattern
-    case (false, true): return Self.multicastPattern
-    case (false, false): return nil
+  /// The cast modes of a sender whose `destination_ip` is settable, nil where it is fixed: it
+  /// advertises UnicastCapable, MulticastCapable or both.
+  private func castModes(for endpoint: NMOSOcaEndpoint) -> CastModes? {
+    guard endpoint.isSender, let capabilities = adaptationData(of: endpoint)?.transmissionCapabilities else {
+      return nil
     }
+    let modes = CastModes(
+      unicast: capabilities.contains(.unicastCapable), multicast: capabilities.contains(.multicastCapable)
+    )
+    return modes.unicast || modes.multicast ? modes : nil
   }
 
   /// An AES67 sender whose adaptation data advertises a cast mode may be given a new
   /// `destination_ip` and `destination_port` (`auto` keeps the one it has); the other
-  /// parameters are fixed at what they are.
+  /// parameters are fixed at what they are. IS-05 constraints are advisory, so `destination_ip`
+  /// carries none: validate(_:staged:) checks it.
   public func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
     let fixed = try await active(of: endpoint).transportParameters.map { $0.mapValues { NMOSConstraint.fixed($0) } }
-    guard let pattern = destinationPattern(for: endpoint), var leg = fixed.first else { return fixed }
-    leg["destination_ip"] = NMOSConstraint(pattern: pattern)
+    guard castModes(for: endpoint) != nil, var leg = fixed.first else { return fixed }
+    leg["destination_ip"] = NMOSConstraint()
     leg["destination_port"] = NMOSConstraint()
     return [leg]
   }
@@ -397,7 +397,7 @@ extension NMOSOcaRTPAdaptation {
     let current = try await active(of: endpoint)
     let previous = Self.destination(in: current, else: nil)
     let wanted = Self.destination(in: staged, else: previous)
-    guard destinationPattern(for: endpoint) != nil, wanted != previous else {
+    guard castModes(for: endpoint) != nil, wanted != previous else {
       guard staged.masterEnable != current.masterEnable else { return }
       return try await enableSender(endpoint, staged.masterEnable)
     }
@@ -411,6 +411,35 @@ extension NMOSOcaRTPAdaptation {
     } catch {
       await restoreSender(endpoint, to: moved ? previous : nil, starting: current.masterEnable && (stops || moved))
       throw error
+    }
+  }
+
+  /// Refuses a staged `destination_ip` the sender cannot send to (400): not an address, the
+  /// unspecified address, a family it cannot describe, or a unicast address or group its
+  /// TransmissionCapabilities lack. `auto` keeps the address it has.
+  public func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
+    guard let modes = castModes(for: endpoint),
+          let address = staged.transportParameters.first?["destination_ip"]?.nonEmptyString, address != "auto"
+    else { return }
+    try Self.check(address, modes)
+  }
+
+  /// `address` parsed (inet_pton) and checked against what the sender can send to.
+  private static func check(_ address: String, _ modes: CastModes) throws {
+    let parsed = [AF_INET, AF_INET6].lazy.compactMap {
+      try? sockaddr_storage(family: sa_family_t($0), presentationAddress: address)
+    }.first
+    guard let parsed, !parsed.isUnspecified else {
+      throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
+    }
+    guard senderFamilies.contains(parsed.ss_family) else {
+      throw NMOSConnectionError.invalid("IPv6 not supported by this sender")
+    }
+    if parsed.isMulticast, !modes.multicast {
+      throw NMOSConnectionError.invalid("This sender cannot send to a multicast group (no MulticastCapable)")
+    }
+    if !parsed.isMulticast, !modes.unicast {
+      throw NMOSConnectionError.invalid("This sender cannot send to a unicast address (no UnicastCapable)")
     }
   }
 

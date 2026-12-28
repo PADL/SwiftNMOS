@@ -62,6 +62,10 @@ public protocol NMOSOcaTransportAdaptation: Sendable {
   /// default a sender's stream is set up outside NMOS, so each is fixed at what it is.
   func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]]
 
+  /// Checks settings about to be staged on the endpoint beyond what its advisory constraints
+  /// say. Throws `NMOSConnectionError.invalid` (400) for a value it cannot be given.
+  func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws
+
   /// The endpoint's current connection, read from its adaptation data. The peer ID is
   /// nil: the device does not know which NMOS resource is at the other end.
   func active(of endpoint: NMOSOcaEndpoint) async throws -> NMOSConnectionState
@@ -151,6 +155,9 @@ public extension NMOSOcaTransportAdaptation {
   func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
     try await active(of: endpoint).transportParameters.map { $0.mapValues { .fixed($0) } }
   }
+
+  /// The constraints say all there is to check.
+  func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {}
 
   /// A sender is disabled only while Connected, where an IEEE 1722 talker stopped with Stop
   /// waits (STREAMING_WAIT); a talker with no listener, or a Dante transmit channel, is Ready.

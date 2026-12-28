@@ -106,14 +106,16 @@ follows that change too.
 
 An AES67 sender whose adaptation data advertises a cast mode (AES70-21
 `Aes67StreamTransmissionCapabilities`) has a settable `destination_ip` and
-`destination_port`; its other parameters stay fixed. `destination_ip` may be an IPv4
-unicast address (1.0.0.0 to 223.255.255.255) with UnicastCapable, a multicast group
-(224.0.0.0/4) with MulticastCapable, or either with both; the constraint's `pattern` says
-which. A sender that reports neither keeps its destination
-fixed. `auto` keeps the address or port the sender has, as a bridge output has no pool of
-its own to choose from. A sender that reports no source port of its own sends from its
-destination port, so `source_port` follows a new `destination_port` only if it is staged
-`auto` with it; otherwise `/staged` and `/active` keep the value staged before.
+`destination_port`; its other parameters stay fixed. IS-05 constraints are advisory, so
+`destination_ip` carries none; a PATCH parses it (`inet_pton`) and refuses (400) an address
+the sender cannot send to: a group without MulticastCapable, a unicast address without
+UnicastCapable (multicast is 224.0.0.0/4 or ff00::/8), the unspecified address, or an IPv6
+address, which the SDP an AES67 sender describes (`IN IP4`) cannot carry yet. A sender
+that reports neither capability keeps its destination fixed. `auto` keeps the address or
+port the sender has, as a bridge output has no pool of its own to choose from. A sender
+that reports no source port of its own sends from its destination port, so `source_port`
+follows a new `destination_port` only if it is staged `auto` with it; otherwise `/staged`
+and `/active` keep the value staged before.
 
 A changed destination is set with `SetEndpointAdaptationData`: the endpoint's own adaptation
 data with the first `IPParameters`' destination changed (one on its first network assignment
@@ -122,9 +124,9 @@ adaptation data cannot be read, the activation fails (500). ConnectAndStart then
 `master_enable` is true (a device such as the media bridge leaves a moved output Ready), and
 if it is false a sender that was enabled is stopped with StopAndDisconnect first. An
 activation that changes neither address nor port sends nothing but a change of
-`master_enable`, so the stream runs on. A refused destination
-fails the activation as the device's status says (ParameterError 400, Locked 423); a start
-refused after it puts the sender back at the destination it had, running if it was.
+`master_enable`, so the stream runs on. A refused destination fails the activation as the
+device's status says (ParameterError 400, Locked 423); a start refused after it puts the
+sender back at the destination it had, running if it was.
 
 ### Activating RTP receivers
 

@@ -31,11 +31,6 @@ final class SenderDestinationTests: XCTestCase {
   t=0 0\r\nm=audio 5004 RTP/AVP 96\r\na=rtpmap:96 L24/48000/8\r\na=sendonly\r\na=ptime:1\r\n
   """
 
-  private static let octet = "(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
-  private static let castPattern = "^(23[0-9]|2[0-2][0-9]|1[0-9]{2}|[1-9][0-9]?)" + octet
-  private static let unicastPattern = "^(22[0-3]|2[01][0-9]|1[0-9]{2}|[1-9][0-9]?)" + octet
-  private static let multicastPattern = "^(22[4-9]|23[0-9])" + octet
-
   /// The adaptation data of a sender to `address`:`port` on network assignment 1, as the
   /// media bridge reports it.
   private static func adaptationData(
@@ -94,6 +89,19 @@ final class SenderDestinationTests: XCTestCase {
     }
   }
 
+  /// The `destination_ip` a PATCH stages on `path`, and the status it gets.
+  @OcaDevice
+  private func stage(
+    _ stack: ConnectionStack,
+    _ path: String,
+    _ address: NMOSJSONValue
+  ) async throws -> HTTPStatusCode {
+    try await patch(stack, path, ["transport_params": [["destination_ip": address]]])
+  }
+
+  /// Its destination is settable and advertised with no pattern, as IS-05 constraints are
+  /// advisory; a PATCH parses it and refuses what is no address, unspecified, or IPv6, which an
+  /// `IN IP4` sender cannot describe.
   @OcaDevice
   func testAUnicastCapableSenderHasASettableDestination() async throws {
     let application = try await makeApplication()
@@ -102,18 +110,31 @@ final class SenderDestinationTests: XCTestCase {
     let constraints = try await stack.send(.GET, "\(path)/constraints")
     XCTAssertEqual(constraints.json, [[
       "source_ip": ["enum": ["192.168.1.1"]], "source_port": ["enum": [5004]], "rtp_enabled": ["enum": [true]],
-      "destination_ip": ["pattern": .string(Self.castPattern)], "destination_port": [:],
+      "destination_ip": [:], "destination_port": [:],
     ]])
-    // IS-05 sender_transport_params_rtp: an IPv4 or IPv6 address, or `auto`
-    let unparsable = try await patch(stack, path, ["transport_params": [["destination_ip": "not-an-address"]]])
-    XCTAssertEqual(unparsable, .badRequest)
-    let ipv6 = try await patch(stack, path, ["transport_params": [["destination_ip": "2001:db8::1"]]])
-    XCTAssertEqual(ipv6, .badRequest)
-    for address in ["0.0.0.0", "240.0.0.1", "255.255.255.255"] {
-      let refused = try await patch(stack, path, ["transport_params": [["destination_ip": .string(address)]]])
+    for address in ["not-an-address", "1.2.3", "300.1.1.1", "::g", "0.0.0.0", "2001:db8::1", "ff3e::1"] {
+      let refused = try await stage(stack, path, .string(address))
       XCTAssertEqual(refused, .badRequest, address)
     }
     XCTAssertTrue(application.adaptations.isEmpty)
+    let unicast = try await stage(stack, path, "192.168.1.30")
+    XCTAssertEqual(unicast, .ok)
+    let group = try await stage(stack, path, "239.1.2.3")
+    XCTAssertEqual(group, .ok)
+    XCTAssertEqual(try destinations(application), ["192.168.1.30:5004", "239.1.2.3:5004"])
+  }
+
+  /// IPv6 is refused for what the sender is, not for its form: the error says so.
+  @OcaDevice
+  func testAnIPv6DestinationIsRefusedAsUnsupportedByTheSender() async throws {
+    let application = try await makeApplication()
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    var body: [String: NMOSJSONValue] = ["transport_params": [["destination_ip": "2001:db8::1"]]]
+    body["activation"] = ["mode": "activate_immediate"]
+    let response = try await stack.send(.PATCH, "\(path)/staged", .object(body))
+    XCTAssertEqual(response.status, .badRequest)
+    XCTAssertEqual(response.json?["error"], "IPv6 not supported by this sender")
   }
 
   @OcaDevice
@@ -122,10 +143,10 @@ final class SenderDestinationTests: XCTestCase {
     let stack = try await ConnectionStack([application])
     let path = "senders/\(await stack.id(application, 1001))"
     let constraints = try await stack.send(.GET, "\(path)/constraints")
-    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], ["pattern": .string(Self.unicastPattern)])
-    let group = try await patch(stack, path, ["transport_params": [["destination_ip": "239.1.2.3"]]])
+    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], [:])
+    let group = try await stage(stack, path, "239.1.2.3")
     XCTAssertEqual(group, .badRequest)
-    let unicast = try await patch(stack, path, ["transport_params": [["destination_ip": "192.168.1.30"]]])
+    let unicast = try await stage(stack, path, "192.168.1.30")
     XCTAssertEqual(unicast, .ok)
     XCTAssertEqual(try destinations(application), ["192.168.1.30:5004"])
   }
@@ -135,13 +156,10 @@ final class SenderDestinationTests: XCTestCase {
     let application = try await makeApplication([.multicastCapable])
     let stack = try await ConnectionStack([application])
     let path = "senders/\(await stack.id(application, 1001))"
-    let constraints = try await stack.send(.GET, "\(path)/constraints")
-    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], ["pattern": .string(Self.multicastPattern)])
-    let unicast = try await patch(stack, path, ["transport_params": [["destination_ip": "192.168.1.30"]]])
+    let unicast = try await stage(stack, path, "192.168.1.30")
     XCTAssertEqual(unicast, .badRequest)
     XCTAssertTrue(application.adaptations.isEmpty)
-
-    let group = try await patch(stack, path, ["transport_params": [["destination_ip": "239.1.2.3"]]])
+    let group = try await stage(stack, path, "239.1.2.3")
     XCTAssertEqual(group, .ok)
     XCTAssertEqual(try destinations(application), ["239.1.2.3:5004"])
   }
