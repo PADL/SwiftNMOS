@@ -49,22 +49,27 @@ final class SenderDestinationTests: XCTestCase {
     )
   }
 
-  /// A running sender to 239.0.0.1:5004 on network assignment 1, with payload type 96.
+  /// A sender to 239.0.0.1:5004 on network assignment 1, with payload type 96, `state`
+  /// (Running), of an application that says it sets destinations unless `settable` is false.
   @OcaDevice
   private func makeApplication(
-    _ capabilities: Aes67StreamTransmissionCapabilities = [.unicastCapable, .multicastCapable]
+    _ capabilities: Aes67StreamTransmissionCapabilities = [.unicastCapable, .multicastCapable],
+    data: Aes67EndpointAdaptationData? = nil,
+    state: OcaMediaStreamEndpointState = .running,
+    settable: Bool = true
   ) async throws -> TestAes67Application {
     _ = try await TestDevice.networkManager()
-    let application = try await TestAes67Application(
-      role: TestDevice.role("Aes67"), deviceDelegate: OcaDevice.shared
-    )
+    let role = try await TestDevice.role("Aes67")
+    let application = try await settable
+      ? TestSettableAes67Application(role: role, deviceDelegate: OcaDevice.shared)
+      : TestAes67Application(role: role, deviceDelegate: OcaDevice.shared)
     application.sendersStart = true
     application.networkInterfaceAssignments = try await [TestDevice.interfaceAssignment(address: "192.168.1.20")]
     application.insert(endpoint: OcaMediaStreamEndpoint(
       idInternal: 1001, direction: .output, userLabel: "Tx 1", networkAssignmentIDs: [1]
-    ), status: .init(state: .running))
+    ), status: .init(state: state))
     var endpoint = try application.endpoint(1001)
-    endpoint.adaptationData = try Self.adaptationData(capabilities: capabilities).blob
+    endpoint.adaptationData = try (data ?? Self.adaptationData(capabilities: capabilities)).blob
     try application.update(endpoint: endpoint)
     return application
   }
@@ -302,5 +307,142 @@ final class SenderDestinationTests: XCTestCase {
     XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "239.0.0.1")
     let staged = try await stack.send(.GET, "\(path)/staged")
     XCTAssertEqual(staged.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "239.0.0.1")
+  }
+
+  /// A start refused after the move gives the sender back its adaptation data as it was,
+  /// description and media selection included, not one rebuilt from its old destination.
+  @OcaDevice
+  func testARefusedStartRestoresTheDescriptionAndMediaSelection() async throws {
+    var data = Self.adaptationData()
+    (data.mediaIDType, data.mediaID) = (.ordinal, "1")
+    let original = try data.blob
+    let application = try await makeApplication(data: data)
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    application.nextStartRefusal = .deviceError
+    let status = try await patch(stack, path, ["transport_params": [["destination_ip": "192.168.1.30"]]])
+    XCTAssertEqual(status, .internalServerError)
+    XCTAssertEqual(application.adaptations.last?.data, original)
+    let restored = try application.endpoint(1001).adaptationData.decode(Aes67EndpointAdaptationData.self)
+    XCTAssertEqual(restored.activeSDP, Self.multicast)
+    XCTAssertEqual(restored.mediaIDType, .ordinal)
+    XCTAssertEqual(restored.mediaID, "1")
+    XCTAssertEqual(application.endpointStatuses[1001]?.state, .running)
+  }
+
+  /// A sender with no destination is put back at none when its start is refused, so the device
+  /// agrees with `/active` and the rolled-back `/staged`.
+  @OcaDevice
+  func testARefusedStartRestoresAnEmptyDestination() async throws {
+    let empty = Self.adaptationData("0.0.0.0", sdp: "")
+    let application = try await makeApplication(data: empty, state: .ready)
+    application.storesAdaptationAsSent = true
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    application.nextStartRefusal = .deviceError
+    let status = try await patch(stack, path, [
+      "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30"]],
+    ])
+    XCTAssertEqual(status, .internalServerError)
+    XCTAssertEqual(try destinations(application), ["192.168.1.30:5004", "0.0.0.0:5004"])
+    XCTAssertEqual(try application.endpoint(1001).adaptationData, try empty.blob)
+    XCTAssertTrue(application.commands.isEmpty)
+    let active = try await stack.send(.GET, "\(path)/active")
+    XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "0.0.0.0")
+    let staged = try await stack.send(.GET, "\(path)/staged")
+    XCTAssertEqual(staged.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "0.0.0.0")
+  }
+
+  /// `auto` on a sender with no destination has nothing to keep: a move that needs an address
+  /// (a new port) is refused, while an activation that changes nothing else is not, nor one
+  /// that leaves the "0.0.0.0" `/staged` starts with.
+  @OcaDevice
+  func testAnAutoDestinationWithNoneToKeepIsRefused() async throws {
+    let application = try await makeApplication(data: Self.adaptationData("0.0.0.0", sdp: ""), state: .ready)
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let moved = try await patch(stack, path, [
+      "transport_params": [["destination_ip": "auto", "destination_port": 5006]],
+    ])
+    XCTAssertEqual(moved, .badRequest)
+    let portOnly = try await patch(stack, path, ["transport_params": [["destination_port": 5006]]])
+    XCTAssertEqual(portOnly, .badRequest)
+    let disabled = try await patch(stack, path, ["master_enable": false])
+    XCTAssertEqual(disabled, .ok)
+    let unchanged = try await patch(stack, path, ["transport_params": [["destination_ip": "auto"]]])
+    XCTAssertEqual(unchanged, .ok)
+    XCTAssertTrue(application.adaptations.isEmpty)
+  }
+
+  /// A device that keeps the adaptation data as it was sent, ActiveSDP empty, reads back at its
+  /// new destination, from IPParameters, and enabled, from its status.
+  @OcaDevice
+  func testADeviceStoringTheDataAsSentReadsBackItsNewDestination() async throws {
+    let application = try await makeApplication()
+    application.storesAdaptationAsSent = true
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let status = try await patch(stack, path, [
+      "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30", "destination_port": 5006]],
+    ])
+    XCTAssertEqual(status, .ok)
+    let stored = try application.endpoint(1001).adaptationData.decode(Aes67EndpointAdaptationData.self)
+    XCTAssertEqual(stored.activeSDP, "")
+    let endpoint = try XCTUnwrap(NMOSOcaEndpoint(application: application, id: 1001))
+    let active = try await NMOSOcaRTPAdaptation().active(of: endpoint)
+    XCTAssertTrue(active.masterEnable)
+    XCTAssertEqual(active.transportParameters.first?["destination_ip"], "192.168.1.30")
+    XCTAssertEqual(active.transportParameters.first?["destination_port"], 5006)
+    XCTAssertEqual(active.transportParameters.first?["source_ip"], "192.168.1.1")
+  }
+
+  /// A device that applies a new destination without stopping the stream is not started
+  /// again, so it is neither refused nor interrupted twice.
+  @OcaDevice
+  func testASenderTheDeviceKeepsRunningIsNotStartedAgain() async throws {
+    let application = try await makeApplication()
+    application.appliesDestinationLive = true
+    application.startRefusal = .invalidRequest
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let status = try await patch(stack, path, [
+      "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30"]],
+    ])
+    XCTAssertEqual(status, .ok)
+    XCTAssertEqual(try destinations(application), ["192.168.1.30:5004"])
+    XCTAssertTrue(application.commands.isEmpty)
+    XCTAssertEqual(application.interruptions, 0)
+    XCTAssertEqual(application.endpointStatuses[1001]?.state, .running)
+  }
+
+  /// An application that does not say it sets destinations keeps them fixed, whatever cast
+  /// modes its senders advertise, rather than failing every activation with NotImplemented.
+  @OcaDevice
+  func testAnApplicationThatCannotSetDestinationsKeepsThemFixed() async throws {
+    let application = try await makeApplication(settable: false)
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let constraints = try await stack.send(.GET, "\(path)/constraints")
+    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], ["enum": ["239.0.0.1"]])
+    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_port"], ["enum": [5004]])
+    let refused = try await stage(stack, path, "192.168.1.30")
+    XCTAssertEqual(refused, .badRequest)
+    XCTAssertTrue(application.adaptations.isEmpty)
+  }
+
+  /// A sender with neither IPParameters nor a network assignment has nowhere to put a
+  /// destination, so it keeps the one it has.
+  @OcaDevice
+  func testASenderWithNoNetworkAssignmentIsFixed() async throws {
+    var data = Self.adaptationData()
+    data.ipParameters = []
+    let application = try await makeApplication(data: data)
+    var endpoint = try application.endpoint(1001)
+    endpoint.networkAssignmentIDs = []
+    try application.update(endpoint: endpoint)
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let constraints = try await stack.send(.GET, "\(path)/constraints")
+    XCTAssertEqual(constraints.json?.arrayValue?.first?["destination_ip"], ["enum": ["239.0.0.1"]])
   }
 }

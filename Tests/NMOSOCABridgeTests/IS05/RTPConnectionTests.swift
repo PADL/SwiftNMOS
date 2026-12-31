@@ -28,9 +28,11 @@ import XCTest
 /// leaves it NotReady. Configuring a running endpoint with the description it runs keeps it
 /// running, as devices do; one that stops a running endpoint counts an interruption. A
 /// `lateStatus` one reports a command's status only after a moment. Senders accept commands
-/// if `sendersStart`. SetEndpointAdaptationData points a sender at its first IP parameters'
-/// destination and leaves it Ready, unless it runs there already, as the media bridge does.
-final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
+/// if `sendersStart`. SetEndpointAdaptationData keeps the data it is given and points a sender
+/// at its first IP parameters' destination, leaving it Ready unless it runs there already, as
+/// the media bridge does; with no ActiveSDP given, it rebuilds its own from the destination
+/// unless `storesAdaptationAsSent`. `appliesDestinationLive` keeps a moved sender Running.
+class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
   var configured = [(
     id: OcaMediaStreamEndpointID,
     sdp: OcaSDPString,
@@ -48,6 +50,8 @@ final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplicati
   var sendersStart = false
   var adaptations = [(id: OcaMediaStreamEndpointID, data: OcaAdaptationData)]()
   var adaptationRefusal: OcaStatus?
+  var storesAdaptationAsSent = false
+  var appliesDestinationLive = false
 
   override func configureEndpointFromSDP(
     endpointID id: OcaMediaStreamEndpointID,
@@ -106,16 +110,21 @@ final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplicati
   ) async throws {
     if let adaptationRefusal { throw Ocp1Error.status(adaptationRefusal) }
     adaptations.append((id, data))
-    let current = try endpoint(id).adaptationData.decode(Aes67EndpointAdaptationData.self)
-    guard let ip = try data.decode(Aes67EndpointAdaptationData.self).ipParameters.first,
-          var sdp = MediaStreamSDP(sdpString: current.activeSDP)
-    else { throw Ocp1Error.status(.parameterError) }
-    let port = ip.destinationPort == 0 ? 5004 : ip.destinationPort
+    var endpoint = try endpoint(id)
+    let stored = try endpoint.adaptationData.decode(Aes67EndpointAdaptationData.self)
+    var new = try data.decode(Aes67EndpointAdaptationData.self)
+    guard let ip = new.ipParameters.first else { throw Ocp1Error.status(.parameterError) }
+    if !storesAdaptationAsSent, new.activeSDP.isEmpty, var sdp = MediaStreamSDP(sdpString: stored.activeSDP) {
+      sdp.destinationAddress = ip.destinationAddress
+      sdp.destinationPort = ip.destinationPort == 0 ? 5004 : ip.destinationPort
+      new.activeSDP = sdp.sdpString
+    }
+    endpoint.adaptationData = try new.blob
+    try update(endpoint: endpoint)
+    let old = stored.ipParameters.first
+    let moved = old?.destinationAddress != ip.destinationAddress || old?.destinationPort != ip.destinationPort
     let running = endpointStatuses[id]?.state == .running
-    if sdp.destinationAddress == ip.destinationAddress, sdp.destinationPort == port, running { return }
-    sdp.destinationAddress = ip.destinationAddress
-    sdp.destinationPort = port
-    try setActiveSDP(sdp.sdpString, endpoint: id)
+    if running, !moved || appliesDestinationLive { return }
     if running { interruptions += 1 }
     update(endpointID: id, status: .init(state: .ready))
   }
@@ -137,6 +146,9 @@ final class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplicati
     try update(endpoint: endpoint)
   }
 }
+
+/// An AES67 application that says it sets its senders' destinations.
+final class TestSettableAes67Application: TestAes67Application, Aes67SenderDestinationSettable {}
 
 /// A Dante application whose even-numbered channels are carried by AES67 flows, which
 /// it describes and accepts as SDP: a description configured on a channel is received once

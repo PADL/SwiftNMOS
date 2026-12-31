@@ -20,6 +20,14 @@ import SocketAddress
 import SwiftOCA
 import SwiftOCADevice
 
+/// An AES67 application that implements SetEndpointAdaptationData for its senders: given
+/// their own adaptation data with a new first IPParameters destination, it sends there. Only
+/// such an application's senders advertise a settable IS-05 `destination_ip` and
+/// `destination_port`. SwiftOCA cannot tell whether a subclass overrides a method (the base
+/// class's throws NotImplemented, and its method table lists it either way), so the
+/// application says so by conforming.
+public protocol Aes67SenderDestinationSettable: SwiftOCADevice.Aes67OcaMediaTransportApplication {}
+
 /// RTP endpoints are connected by exchanging SDP. An AES67 application carries the
 /// active description in its endpoints' adaptation data and takes a new one through
 /// ConfigureEndpointFromSDP; any other application does both through
@@ -28,7 +36,7 @@ import SwiftOCADevice
 extension NMOSOcaRTPAdaptation {
   /// RFC 3551's default RTP port, for an endpoint that has not been given one.
   private static let defaultPort: Int64 = 5004
-  private static let unspecifiedAddress = "0.0.0.0"
+  nonisolated private static let unspecifiedAddress = "0.0.0.0"
 
   // MARK: Reading
 
@@ -96,23 +104,30 @@ extension NMOSOcaRTPAdaptation {
     let sdp = await activeSDP(of: endpoint)
     let interfaces = await endpoint.interfaceAddresses
     let ip = adaptationData(of: endpoint)?.ipParameters.first
-    let port = sdp.map { Int64($0.destinationPort) } ?? Self.defaultPort
 
     var parameters: NMOSTransportParameters
+    let enabled: Bool
     if endpoint.isSender {
+      // without a description, from IPParameters: a device may keep adaptation data as given
+      let destination = Self.senderDestination(sdp, ip)
+      let port = destination?.port ?? Self.defaultPort
       let sourcePort = ip.map { Int64($0.sourcePort) }.flatMap { $0 == 0 ? nil : $0 } ?? port
+      let ipSource = ip.flatMap { Self.specified($0.sourceAddress) }
+      let source = sdp.map { $0.sourceAddress ?? $0.originAddress } ?? ipSource
       parameters = [
-        "source_ip": .string(sdp?.sourceAddress ?? sdp?.originAddress ?? interfaces.first ?? Self.unspecifiedAddress),
-        "destination_ip": .string(sdp?.destinationAddress ?? Self.unspecifiedAddress),
+        "source_ip": .string(source ?? interfaces.first ?? Self.unspecifiedAddress),
+        "destination_ip": .string(destination?.address ?? Self.unspecifiedAddress),
         "source_port": .integer(sourcePort),
         "destination_port": .integer(port),
       ]
+      // with no description, enabled only while the status says it sends
+      enabled = sdp != nil ? isSenderEnabled(endpoint) : destination != nil && state(of: endpoint) == .running
     } else {
       parameters = Self.receiverParameters(sdp, interfaces: interfaces)
+      enabled = sdp != nil && isReceiverEnabled(endpoint)
     }
     // with one leg there is nothing for this to say that `master_enable` does not
     parameters["rtp_enabled"] = true
-    let enabled = sdp != nil && (endpoint.isSender ? isSenderEnabled(endpoint) : isReceiverEnabled(endpoint))
     return NMOSConnectionState(masterEnable: enabled, transportParameters: [parameters])
   }
 
@@ -348,83 +363,156 @@ extension NMOSOcaRTPAdaptation {
 
   // MARK: Sender destination
 
-  /// The address families an AES67 sender can be pointed at: MediaStreamSDP describes `IN IP4`
-  /// connections only (RFC 8866 Section 5.7), so an IPv6 destination is refused until it does.
-  private static let senderFamilies: Set<sa_family_t> = [sa_family_t(AF_INET)]
-
-  /// Where a sender sends: IS-05 `destination_ip` and `destination_port`.
+  /// Where a sender sends: IS-05 `destination_ip`, in inet_ntop's form so that two spellings
+  /// of one address compare equal, and `destination_port`.
   private struct Destination: Equatable {
-    var address: String
+    let address: String
     var port: Int64
-  }
 
-  /// The AES70-21 Aes67StreamTransmissionCapabilities of a sender whose `destination_ip` is
-  /// settable, nil where it is fixed: it advertises UnicastCapable, MulticastCapable or both.
-  private func castModes(for endpoint: NMOSOcaEndpoint) -> Aes67StreamTransmissionCapabilities? {
-    guard endpoint.isSender, let capabilities = adaptationData(of: endpoint)?.transmissionCapabilities else {
-      return nil
+    init(_ parsed: sockaddr_in, port: Int64) {
+      self.init(canonical: (try? parsed.presentationAddressNoPort) ?? NMOSOcaRTPAdaptation.unspecifiedAddress, port: port)
     }
-    return capabilities.isDisjoint(with: [.unicastCapable, .multicastCapable]) ? nil : capabilities
+
+    /// An address that is not IPv4 is kept as it is.
+    init(address: String, port: Int64) {
+      guard let parsed = NMOSOcaRTPAdaptation.ipv4(address) else { self.init(canonical: address, port: port); return }
+      self.init(parsed, port: port)
+    }
+
+    private init(canonical address: String, port: Int64) {
+      self.address = address
+      self.port = port
+    }
+
+    var isUnspecified: Bool { address == NMOSOcaRTPAdaptation.unspecifiedAddress }
   }
 
-  /// An AES67 sender whose adaptation data advertises a cast mode may be given a new
-  /// `destination_ip` and `destination_port` (`auto` keeps the one it has); the other
-  /// parameters are fixed at what they are. IS-05 constraints are advisory, so `destination_ip`
-  /// carries none: validate(_:staged:) checks it.
+  /// `text` parsed as an IPv4 address (inet_pton), nil when it is not one.
+  nonisolated private static func ipv4(_ text: String) -> sockaddr_in? {
+    try? sockaddr_in(family: sa_family_t(AF_INET), presentationAddress: text)
+  }
+
+  /// `text`, nil when it is empty or the unspecified IPv4 address: an address that names nothing.
+  nonisolated private static func specified(_ text: String) -> String? {
+    text.isEmpty || ipv4(text)?.isUnspecified == true ? nil : text
+  }
+
+  /// Where a sender sends, from its description, else from its first IPParameters for a device
+  /// that keeps the adaptation data as it was given; nil when it is sent nowhere.
+  private static func senderDestination(
+    _ sdp: MediaStreamSDP?,
+    _ ip: Aes67EndpointIPParameters?
+  ) -> Destination? {
+    if let sdp { return Destination(address: sdp.destinationAddress, port: Int64(sdp.destinationPort)) }
+    guard let ip, let address = specified(ip.destinationAddress) else { return nil }
+    return Destination(address: address, port: ip.destinationPort == 0 ? defaultPort : Int64(ip.destinationPort))
+  }
+
+  /// The AES70-21 Aes67StreamTransmissionCapabilities and Aes67EndpointAdaptationData of a
+  /// sender whose `destination_ip` is settable, nil where it is fixed. Settable means the
+  /// application says it implements SetEndpointAdaptationData (`Aes67SenderDestinationSettable`),
+  /// the sender advertises UnicastCapable or MulticastCapable, and it has IPParameters or a
+  /// network assignment, on which the data is given IPParameters if it has none.
+  private func settable(
+    _ endpoint: NMOSOcaEndpoint
+  ) -> (modes: Aes67StreamTransmissionCapabilities, data: Aes67EndpointAdaptationData)? {
+    guard endpoint.isSender, endpoint.application is any Aes67SenderDestinationSettable,
+          var data = adaptationData(of: endpoint),
+          !data.transmissionCapabilities.isDisjoint(with: [.unicastCapable, .multicastCapable])
+    else { return nil }
+    if data.ipParameters.isEmpty {
+      guard let assignment = endpoint.endpoint.networkAssignmentIDs.first else { return nil }
+      data.ipParameters = [.init(networkAssignmentID: assignment)]
+    }
+    return (data.transmissionCapabilities, data)
+  }
+
+  /// A settable sender (settable(_:)) may be given a new `destination_ip` and
+  /// `destination_port` (`auto` keeps the one it has); the other parameters are fixed at what
+  /// they are. IS-05 constraints are advisory, so `destination_ip` carries none:
+  /// validate(_:staged:) checks it.
   public func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
     let fixed = try await fixedConstraints(of: endpoint)
-    guard castModes(for: endpoint) != nil, var leg = fixed.first else { return fixed }
+    guard settable(endpoint) != nil, var leg = fixed.first else { return fixed }
     leg["destination_ip"] = NMOSConstraint()
     leg["destination_port"] = NMOSConstraint()
     return [leg]
   }
 
   /// A staged change of destination is set with SetEndpointAdaptationData, then the sender is
-  /// started with ConnectAndStart (AES70-21 Annex F) if `master_enable` is true, or stopped and
-  /// disconnected first with StopAndDisconnect if it is false and the sender is enabled. An
-  /// unchanged destination is not sent, so the stream runs on. A failure puts the sender back
-  /// as it was.
+  /// started with ConnectAndStart (AES70-21 Annex F) if `master_enable` is true and the device
+  /// did not keep it Running, or stopped and disconnected first with StopAndDisconnect if it is
+  /// false and the sender is enabled. An unchanged destination is not sent, so the stream runs
+  /// on. A failure puts the sender back as it was: its adaptation data as it was read before.
   public func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
+    let endpoint = endpoint.refreshed
     let current = try await active(of: endpoint)
-    let previous = Self.destination(in: current, else: nil)
-    let wanted = Self.destination(in: staged, else: previous)
-    guard castModes(for: endpoint) != nil, wanted != previous else {
+    guard let (modes, data) = settable(endpoint), let wanted = try Self.move(staged, from: current, modes) else {
       return try await enableSender(endpoint, staged.masterEnable, from: current)
     }
+    let original = endpoint.endpoint.adaptationData
     let stops = !staged.masterEnable && current.masterEnable
     if stops { try await applyEndpointCommand(.stopAndDisconnect, to: endpoint) }
     var moved = false
     do {
-      try await setDestination(endpoint, wanted)
+      try await setAdaptationData(endpoint, Self.pointed(data, at: wanted))
       moved = true
-      if staged.masterEnable { try await applyEndpointCommand(.connectAndStart, to: endpoint) }
+      if staged.masterEnable { try await startUnlessRunning(endpoint) }
     } catch {
-      await restoreSender(endpoint, to: moved ? previous : nil, starting: current.masterEnable && (stops || moved))
+      await restoreSender(endpoint, to: moved ? original : nil, starting: current.masterEnable && (stops || moved))
       throw error
     }
   }
 
-  /// Refuses a staged `destination_ip` the sender cannot send to (400): not an address, the
-  /// unspecified or a loopback address, a family it cannot describe, or a unicast address or
-  /// group its TransmissionCapabilities lack. `auto`, and the address it sends to, pass.
+  /// Refuses a staged destination the sender cannot be moved to (400): see move(_:from:_:).
   public func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
-    guard let modes = castModes(for: endpoint),
-          let address = staged.transportParameters.first?["destination_ip"]?.explicitString,
-          try await address != Self.destination(in: active(of: endpoint), else: nil).address
-    else { return }
-    try Self.check(address, modes)
+    let endpoint = endpoint.refreshed
+    guard let modes = settable(endpoint)?.modes else { return }
+    _ = try await Self.move(staged, from: active(of: endpoint), modes)
   }
 
-  /// `address` parsed (inet_pton) and checked against what the sender can send to.
-  private static func check(_ address: String, _ modes: Aes67StreamTransmissionCapabilities) throws {
-    let parsed = [AF_INET, AF_INET6].lazy.compactMap {
-      try? sockaddr_storage(family: sa_family_t($0), presentationAddress: address)
-    }.first
-    guard let parsed, !parsed.isUnspecified, !parsed.isLoopback else {
-      throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
+  /// The destination `staged` moves a sender at `current` to, nil when it stays where it is.
+  /// `auto` keeps the address or port the sender has: IS-05 lets a sender choose, and a bridge
+  /// output has no pool to choose from. Throws `invalid` (400) for an explicit address parse(_:) or
+  /// classify(_:_:) refuses, and for a move that leaves `auto` with no address to keep.
+  private static func move(
+    _ staged: NMOSConnectionState,
+    from current: NMOSConnectionState,
+    _ modes: Aes67StreamTransmissionCapabilities
+  ) throws -> Destination? {
+    let previous = destination(in: current)
+    let parameters = staged.transportParameters.first ?? [:]
+    var wanted = previous
+    if let port = parameters["destination_port"]?.integerValue { wanted.port = port }
+    // the address the sender sends to passes, whatever it is: /staged starts as /active
+    if let text = parameters["destination_ip"]?.explicitString, Destination(address: text, port: 0).address != previous.address {
+      let parsed = try parse(text)
+      try classify(parsed, modes)
+      wanted = Destination(parsed, port: wanted.port)
     }
-    guard senderFamilies.contains(parsed.ss_family) else {
+    guard wanted != previous else { return nil }
+    guard !wanted.isUnspecified else {
+      throw NMOSConnectionError.invalid("The sender has no destination to keep: `destination_ip` must name one")
+    }
+    return wanted
+  }
+
+  /// `address` parsed (inet_pton) as the IPv4 address an AES67 sender can describe: its SDP is
+  /// `IN IP4` (RFC 8866 Section 5.7), so an IPv6 address is refused (400) until it is not.
+  private static func parse(_ address: String) throws -> sockaddr_in {
+    if let parsed = ipv4(address) { return parsed }
+    if (try? sockaddr_in6(family: sa_family_t(AF_INET6), presentationAddress: address)) != nil {
       throw NMOSConnectionError.invalid("IPv6 not supported by this sender")
+    }
+    throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
+  }
+
+  /// Refuses (400) an address no sender sends to, the unspecified or a loopback one, and a
+  /// unicast address or group the sender's TransmissionCapabilities lack.
+  private static func classify(_ parsed: sockaddr_in, _ modes: Aes67StreamTransmissionCapabilities) throws {
+    guard !parsed.isUnspecified, !parsed.isLoopback else {
+      let address = (try? parsed.presentationAddressNoPort) ?? ""
+      throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
     }
     if parsed.isMulticast, !modes.contains(.multicastCapable) {
       throw NMOSConnectionError.invalid("This sender cannot send to a multicast group (no MulticastCapable)")
@@ -434,34 +522,35 @@ extension NMOSOcaRTPAdaptation {
     }
   }
 
-  /// The destination `state` stages, with what `current` has for a parameter it leaves `auto`.
-  private static func destination(in state: NMOSConnectionState, else current: Destination?) -> Destination {
+  /// The destination a sender's `/active` state reports.
+  private static func destination(in state: NMOSConnectionState) -> Destination {
     let parameters = state.transportParameters.first ?? [:]
-    let address = parameters["destination_ip"]?.explicitString
     return Destination(
-      address: address ?? current?.address ?? unspecifiedAddress,
-      port: parameters["destination_port"]?.integerValue ?? current?.port ?? defaultPort
+      address: parameters["destination_ip"]?.explicitString ?? unspecifiedAddress,
+      port: parameters["destination_port"]?.integerValue ?? defaultPort
     )
   }
 
-  /// Points the sender at `destination` with SetEndpointAdaptationData: its own AES70-21
-  /// Aes67EndpointAdaptationData with the first IPParameters' destination changed (one on its
-  /// first network assignment if it has none) and no ActiveSDP, which ConfigureEndpointFromSDP sets.
-  private func setDestination(_ endpoint: NMOSOcaEndpoint, _ destination: Destination) async throws {
-    let current = endpoint.refreshed
-    guard var data = adaptationData(of: current) else {
-      throw NMOSConnectionError.failed("The sender's adaptation data could not be read")
-    }
-    if data.ipParameters.isEmpty {
-      data.ipParameters = [.init(networkAssignmentID: current.endpoint.networkAssignmentIDs.first ?? 0)]
-    }
+  /// A settable sender's own AES70-21 Aes67EndpointAdaptationData (settable(_:)) pointed at
+  /// `destination`: the first IPParameters' destination changed, and no ActiveSDP or media
+  /// selection, which ConfigureEndpointFromSDP sets.
+  private static func pointed(_ data: Aes67EndpointAdaptationData, at destination: Destination) throws -> OcaAdaptationData {
+    var data = data
     data.ipParameters[0].destinationAddress = destination.address
     data.ipParameters[0].destinationPort = UInt16(clamping: destination.port)
     (data.activeSDP, data.mediaIDType, data.mediaID) = ("", .none, "")
     do {
+      return try data.blob
+    } catch {
+      throw NMOSConnectionError.failed("The sender's adaptation data could not be encoded")
+    }
+  }
+
+  private func setAdaptationData(_ endpoint: NMOSOcaEndpoint, _ data: OcaAdaptationData) async throws {
+    do {
       try await endpoint.application.setEndpointAdaptationData(
         endpointID: endpoint.endpoint.idInternal,
-        data: data.blob,
+        data: data,
         from: NMOSOcaControlController.connection
       )
     } catch {
@@ -469,13 +558,20 @@ extension NMOSOcaRTPAdaptation {
     }
   }
 
-  /// Puts a sender back after a failed activation: at `previous`, the destination it had
-  /// before one was set, unless it had none, and started again if `starting`. Best effort:
-  /// the activation's own failure is what the client is told.
-  private func restoreSender(_ endpoint: NMOSOcaEndpoint, to previous: Destination?, starting: Bool) async {
-    if let previous, previous.address != Self.unspecifiedAddress { try? await setDestination(endpoint, previous) }
+  /// Starts a sender with ConnectAndStart unless the device reports it Running: a device may
+  /// apply a new destination without stopping the stream, and refuse a start of a running one.
+  private func startUnlessRunning(_ endpoint: NMOSOcaEndpoint) async throws {
+    guard state(of: endpoint) != .running else { return }
+    try await applyEndpointCommand(.connectAndStart, to: endpoint)
+  }
+
+  /// Puts a sender back after a failed activation: gives it `original`, the adaptation data it
+  /// had before it was moved (nil if it was not), whatever its destination was, and starts it
+  /// again if `starting`. Best effort: the activation's own failure is what the client is told.
+  private func restoreSender(_ endpoint: NMOSOcaEndpoint, to original: OcaAdaptationData?, starting: Bool) async {
+    if let original { try? await setAdaptationData(endpoint, original) }
     guard starting else { return }
-    try? await applyEndpointCommand(.connectAndStart, to: endpoint)
+    try? await startUnlessRunning(endpoint)
   }
 
   private func configure(_ endpoint: NMOSOcaEndpoint, _ selection: Selection) async throws {

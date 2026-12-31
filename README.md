@@ -104,30 +104,39 @@ follows that change too.
 
 ### AES67 sender destinations
 
-An AES67 sender whose adaptation data advertises a cast mode (AES70-21
-`Aes67StreamTransmissionCapabilities`) has a settable `destination_ip` and
-`destination_port`; its other parameters stay fixed. IS-05 constraints are advisory, so
-`destination_ip` carries none; a PATCH parses it (`inet_pton`) and refuses (400) an address
-the sender cannot send to: a group without MulticastCapable, a unicast address without
-UnicastCapable (multicast is 224.0.0.0/4 or ff00::/8), the unspecified or a loopback
-address, or an IPv6 address, which the SDP an AES67 sender describes (`IN IP4`) cannot
-carry yet; the address the sender already sends to always passes. A sender that reports
-neither capability keeps its destination fixed. `auto` keeps the address or
-port the sender has, as a bridge output has no pool of its own to choose from. A sender
-that reports no source port of its own sends from its destination port, so `source_port`
-follows a new `destination_port` only if it is staged `auto` with it; otherwise `/staged`
-and `/active` keep the value staged before.
+An AES67 sender has a settable `destination_ip` and `destination_port` when its application
+conforms to `Aes67SenderDestinationSettable`, saying it implements
+`SetEndpointAdaptationData` (SwiftOCA cannot tell whether a subclass overrides a method), its
+adaptation data advertises a cast mode (AES70-21 `Aes67StreamTransmissionCapabilities`), and
+it has `IPParameters` or a network assignment to put a destination on; otherwise its
+destination stays fixed, as its other parameters always do. IS-05 constraints are advisory,
+so `destination_ip` carries none; a PATCH parses it (`inet_pton`) and refuses (400) an
+address the sender cannot send to: a group without MulticastCapable, a unicast address
+without UnicastCapable, the unspecified or a loopback address, or an IPv6 address, which the
+SDP an AES67 sender describes (`IN IP4`) cannot carry yet; the address the sender already
+sends to always passes, and addresses are compared parsed, not as strings. IS-05 lets a
+sender choose its own address for `auto`; a bridge output has no pool to choose from, so
+`auto` keeps the address or port the sender has. A sender with no destination has nothing
+for `auto` to keep: a change that needs one (a new port) is refused (400), while an
+activation that changes nothing else is not, whether it stages `auto` or the 0.0.0.0 that
+`/staged`, starting as `/active`, already holds. A sender that reports no source port of its own sends from its
+destination port, so `source_port` follows a new `destination_port` only if it is staged
+`auto` with it; otherwise `/staged` and `/active` keep the value staged before.
 
 A changed destination is set with `SetEndpointAdaptationData`: the endpoint's own adaptation
 data with the first `IPParameters`' destination changed (one on its first network assignment
 if it has none) and no `ActiveSDP`, which only `ConfigureEndpointFromSDP` sets. If the
-adaptation data cannot be read, the activation fails (500). ConnectAndStart then starts it if
-`master_enable` is true (a device such as the media bridge leaves a moved output Ready), and
-if it is false a sender that was enabled is stopped with StopAndDisconnect first. An
-activation that changes neither address nor port sends nothing but a change of
-`master_enable`, so the stream runs on. A refused destination fails the activation as the
-device's status says (ParameterError 400, Locked 423); a start refused after it puts the
-sender back at the destination it had, running if it was.
+adaptation data cannot be read, the activation fails (500). If `master_enable` is true,
+ConnectAndStart then starts the sender unless the device reports it Running (the media bridge
+leaves a moved output Ready; a device may instead move a running stream in place); if it is
+false, a sender that was enabled is stopped with StopAndDisconnect first. An activation that
+changes neither address nor port sends nothing but a change of `master_enable`, so the stream
+runs on. A refused destination fails the activation as the device's status says
+(ParameterError 400, Locked 423); a start refused after it gives the sender back the
+adaptation data it had, description and media selection included, whatever its destination
+was, and starts it again if it was running. `/active` reads a sender's destination from its
+`ActiveSDP`, or from its first `IPParameters` on a device that keeps the data as it was given,
+and then counts it enabled only while its status is Running.
 
 ### Activating RTP receivers
 
