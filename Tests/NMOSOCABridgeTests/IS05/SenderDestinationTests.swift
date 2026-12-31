@@ -396,23 +396,56 @@ final class SenderDestinationTests: XCTestCase {
     XCTAssertEqual(active.transportParameters.first?["source_ip"], "192.168.1.1")
   }
 
-  /// A device that applies a new destination without stopping the stream is not started
-  /// again, so it is neither refused nor interrupted twice.
+  /// A device that applies a new destination without stopping the stream refuses the start
+  /// that follows (InvalidRequest): the sender runs, so that is success, with no restore.
   @OcaDevice
-  func testASenderTheDeviceKeepsRunningIsNotStartedAgain() async throws {
+  func testARefusedRedundantStartOfARunningSenderSucceeds() async throws {
     let application = try await makeApplication()
     application.appliesDestinationLive = true
-    application.startRefusal = .invalidRequest
+    application.refusesRedundantStart = true
     let stack = try await ConnectionStack([application])
     let path = "senders/\(await stack.id(application, 1001))"
     let status = try await patch(stack, path, [
       "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30"]],
     ])
     XCTAssertEqual(status, .ok)
+    // the refused start is all that was sent: no restore, no second start
     XCTAssertEqual(try destinations(application), ["192.168.1.30:5004"])
     XCTAssertTrue(application.commands.isEmpty)
     XCTAssertEqual(application.interruptions, 0)
     XCTAssertEqual(application.endpointStatuses[1001]?.state, .running)
+  }
+
+  /// A device whose status reports the Ready a move leaves only later still reads Running when
+  /// the move returns: the sender is started all the same, and runs.
+  @OcaDevice
+  func testAMovedSenderIsStartedThoughItsStatusIsLate() async throws {
+    let application = try await makeApplication()
+    application.lateAdaptationStatus = true
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let status = try await patch(stack, path, [
+      "master_enable": true, "transport_params": [["destination_ip": "192.168.1.30"]],
+    ])
+    XCTAssertEqual(status, .ok)
+    XCTAssertEqual(application.commands.map(\.command), [.connectAndStart])
+    await application.pendingStatus?.value
+    XCTAssertEqual(application.endpointStatuses[1001]?.state, .running)
+  }
+
+  /// A `destination_port` outside 1-65535 is refused at PATCH (IS-05 sender_transport_params_rtp),
+  /// not clamped, and nothing is sent.
+  @OcaDevice
+  func testAnOutOfRangeDestinationPortIsRefused() async throws {
+    let application = try await makeApplication()
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    for port: NMOSJSONValue in [0, -1, 65536, 100_000] {
+      let refused = try await patch(stack, path, ["transport_params": [["destination_port": port]]])
+      XCTAssertEqual(refused, .badRequest, "\(port)")
+    }
+    XCTAssertTrue(application.adaptations.isEmpty)
+    XCTAssertTrue(application.commands.isEmpty)
   }
 
   /// An application that does not say it sets destinations keeps them fixed, whatever cast

@@ -127,9 +127,11 @@ A changed destination is set with `SetEndpointAdaptationData`: the endpoint's ow
 data with the first `IPParameters`' destination changed (one on its first network assignment
 if it has none) and no `ActiveSDP`, which only `ConfigureEndpointFromSDP` sets. If the
 adaptation data cannot be read, the activation fails (500). If `master_enable` is true,
-ConnectAndStart then starts the sender unless the device reports it Running (the media bridge
-leaves a moved output Ready; a device may instead move a running stream in place); if it is
-false, a sender that was enabled is stopped with StopAndDisconnect first. An activation that
+ConnectAndStart then starts the sender, whatever its status reads, as a proxy may report the
+Ready a move leaves (the media bridge's) only later; a device that moved a running stream in
+place may refuse that start (InvalidRequest), which counts as success if its status says
+Running. If it is false, a sender that was enabled is stopped with StopAndDisconnect first.
+A `destination_port` outside 1-65535 is refused (400). An activation that
 changes neither address nor port sends nothing but a change of `master_enable`, so the stream
 runs on. A refused destination fails the activation as the device's status says
 (ParameterError 400, Locked 423); a start refused after it gives the sender back the

@@ -440,9 +440,9 @@ extension NMOSOcaRTPAdaptation {
   }
 
   /// A staged change of destination is set with SetEndpointAdaptationData, then the sender is
-  /// started with ConnectAndStart (AES70-21 Annex F) if `master_enable` is true and the device
-  /// did not keep it Running, or stopped and disconnected first with StopAndDisconnect if it is
-  /// false and the sender is enabled. An unchanged destination is not sent, so the stream runs
+  /// started with ConnectAndStart (AES70-21 Annex F) if `master_enable` is true (start(_:)), or
+  /// stopped and disconnected first with StopAndDisconnect if it is false and the sender is
+  /// enabled. An unchanged destination is not sent, so the stream runs
   /// on. A failure puts the sender back as it was: its adaptation data as it was read before.
   public func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
     let endpoint = endpoint.refreshed
@@ -457,7 +457,7 @@ extension NMOSOcaRTPAdaptation {
     do {
       try await setAdaptationData(endpoint, Self.pointed(data, at: wanted))
       moved = true
-      if staged.masterEnable { try await startUnlessRunning(endpoint) }
+      if staged.masterEnable { try await start(endpoint) }
     } catch {
       await restoreSender(endpoint, to: moved ? original : nil, starting: current.masterEnable && (stops || moved))
       throw error
@@ -483,6 +483,7 @@ extension NMOSOcaRTPAdaptation {
     let previous = destination(in: current)
     let parameters = staged.transportParameters.first ?? [:]
     var wanted = previous
+    // the IS-05 schema check has refused a port outside 1-65535 (NMOSConnectionValidation)
     if let port = parameters["destination_port"]?.integerValue { wanted.port = port }
     // the address the sender sends to passes, whatever it is: /staged starts as /active
     if let text = parameters["destination_ip"]?.explicitString, Destination(address: text, port: 0).address != previous.address {
@@ -558,11 +559,21 @@ extension NMOSOcaRTPAdaptation {
     }
   }
 
-  /// Starts a sender with ConnectAndStart unless the device reports it Running: a device may
-  /// apply a new destination without stopping the stream, and refuse a start of a running one.
-  private func startUnlessRunning(_ endpoint: NMOSOcaEndpoint) async throws {
-    guard state(of: endpoint) != .running else { return }
-    try await applyEndpointCommand(.connectAndStart, to: endpoint)
+  /// Starts a moved sender with ConnectAndStart, whatever its status reads: a proxy may report
+  /// the Ready a move leaves only later. A device that moved the stream in place may refuse to
+  /// start a running endpoint (InvalidRequest); that counts as started if the status says Running.
+  private func start(_ endpoint: NMOSOcaEndpoint) async throws {
+    do {
+      try await endpoint.application.applyEndpointCommand(
+        endpointID: endpoint.endpoint.idInternal,
+        command: .connectAndStart,
+        from: NMOSOcaControlController.connection
+      )
+    } catch Ocp1Error.status(.invalidRequest) where state(of: endpoint) == .running {
+      return
+    } catch {
+      throw Self.refusal(of: .connectAndStart, error)
+    }
   }
 
   /// Puts a sender back after a failed activation: gives it `original`, the adaptation data it
@@ -571,7 +582,7 @@ extension NMOSOcaRTPAdaptation {
   private func restoreSender(_ endpoint: NMOSOcaEndpoint, to original: OcaAdaptationData?, starting: Bool) async {
     if let original { try? await setAdaptationData(endpoint, original) }
     guard starting else { return }
-    try? await startUnlessRunning(endpoint)
+    try? await start(endpoint)
   }
 
   private func configure(_ endpoint: NMOSOcaEndpoint, _ selection: Selection) async throws {

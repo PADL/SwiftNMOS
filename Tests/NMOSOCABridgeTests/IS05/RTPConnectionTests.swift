@@ -31,7 +31,9 @@ import XCTest
 /// if `sendersStart`. SetEndpointAdaptationData keeps the data it is given and points a sender
 /// at its first IP parameters' destination, leaving it Ready unless it runs there already, as
 /// the media bridge does; with no ActiveSDP given, it rebuilds its own from the destination
-/// unless `storesAdaptationAsSent`. `appliesDestinationLive` keeps a moved sender Running.
+/// unless `storesAdaptationAsSent`. `appliesDestinationLive` keeps a moved sender Running;
+/// `lateAdaptationStatus` reports a moved sender Ready only after a moment, unless a command
+/// changes its status first; `refusesRedundantStart` refuses to start a running endpoint.
 class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
   var configured = [(
     id: OcaMediaStreamEndpointID,
@@ -52,6 +54,10 @@ class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
   var adaptationRefusal: OcaStatus?
   var storesAdaptationAsSent = false
   var appliesDestinationLive = false
+  var lateAdaptationStatus = false
+  var refusesRedundantStart = false
+  /// The late status of a move, while it is pending.
+  private(set) var pendingStatus: Task<Void, Never>?
 
   override func configureEndpointFromSDP(
     endpointID id: OcaMediaStreamEndpointID,
@@ -80,6 +86,9 @@ class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
     }
     let starts = command == .start || command == .connectAndStart
     if let startRefusal, starts { throw Ocp1Error.status(startRefusal) }
+    if refusesRedundantStart, starts, endpointStatuses[id]?.state == .running {
+      throw Ocp1Error.status(.invalidRequest)
+    }
     if let refusal = nextStartRefusal, starts {
       nextStartRefusal = nil
       throw Ocp1Error.status(refusal)
@@ -87,6 +96,7 @@ class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
     let stops = [.stop, .stopAndDisconnect, .disconnect, .setReady].contains(command)
     if let stopRefusal, stops { throw Ocp1Error.status(stopRefusal) }
     commands.append((id, command))
+    pendingStatus?.cancel()
     if stops, endpointStatuses[id]?.state == .running { interruptions += 1 }
     let running = endpointStatuses[id]?.state == .running
     let state: OcaMediaStreamEndpointState = switch command {
@@ -126,7 +136,13 @@ class TestAes67Application: SwiftOCADevice.Aes67OcaMediaTransportApplication {
     let running = endpointStatuses[id]?.state == .running
     if running, !moved || appliesDestinationLive { return }
     if running { interruptions += 1 }
-    update(endpointID: id, status: .init(state: .ready))
+    guard lateAdaptationStatus else { return update(endpointID: id, status: .init(state: .ready)) }
+    pendingStatus?.cancel()
+    pendingStatus = Task { @OcaDevice in
+      try? await Task.sleep(for: .milliseconds(200))
+      guard !Task.isCancelled else { return }
+      self.update(endpointID: id, status: .init(state: .ready))
+    }
   }
 
   /// What the device would do on being patched by another controller.

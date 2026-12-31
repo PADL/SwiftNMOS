@@ -212,12 +212,16 @@ public extension NMOSOcaTransportAdaptation {
         command: command,
         from: NMOSOcaControlController.connection
       )
-    } catch Ocp1Error.status(.locked) {
-      throw NMOSConnectionError(Ocp1Error.status(.locked))
     } catch {
-      let reason = if case let Ocp1Error.status(status) = error { "\(status)" } else { "\(error)" }
-      throw NMOSConnectionError.failed("The device refused ApplyEndpointCommand \(command) (\(reason))")
+      throw Self.refusal(of: command, error)
     }
+  }
+
+  /// The IS-05 error for an ApplyEndpointCommand the device refused with `error`.
+  internal static func refusal(of command: OcaMediaStreamEndpointCommand, _ error: any Error) -> NMOSConnectionError {
+    if case Ocp1Error.status(.locked) = error { return NMOSConnectionError(error) }
+    let reason = if case let Ocp1Error.status(status) = error { "\(status)" } else { "\(error)" }
+    return NMOSConnectionError.failed("The device refused ApplyEndpointCommand \(command) (\(reason))")
   }
 
   /// What an activation that succeeded leaves the endpoint doing, read from the device.
