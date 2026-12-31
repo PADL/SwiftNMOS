@@ -78,6 +78,11 @@ public final class NMOSOcaConnectionProvider: NMOSConnectionProvider {
     return try await found.adaptation.transportParameters(from: file, for: found.endpoint)
   }
 
+  public func validate(_ kind: NMOSResourceKind, id: NMOSID, staged: NMOSConnectionState) async throws {
+    let found = try await find(kind, id)
+    try await found.adaptation.validate(found.endpoint, staged: staged)
+  }
+
   public func activate(
     _ kind: NMOSResourceKind,
     id: NMOSID,

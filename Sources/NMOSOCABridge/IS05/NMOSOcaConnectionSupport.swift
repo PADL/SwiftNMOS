@@ -87,4 +87,9 @@ extension NMOSJSONValue {
     guard let string = stringValue, !string.isEmpty else { return nil }
     return string
   }
+
+  /// A string parameter given a value of its own: neither null, empty nor IS-05 `auto`.
+  var explicitString: String? {
+    nonEmptyString.flatMap { $0 == "auto" ? nil : $0 }
+  }
 }

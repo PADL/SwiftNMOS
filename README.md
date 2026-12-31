@@ -65,12 +65,13 @@ MS-05-02 v1.0.
 ### Enabling and disabling senders
 
 A sender's stream is set up outside NMOS, so its transport parameters are fixed by its
-constraints. IS-05 `master_enable` enables and disables it with the AES70 method
-`ApplyEndpointCommand`: ConnectAndStart and StopAndDisconnect (AES70-21 Annex F). Stop
-alone would leave the endpoint Connected, still announced (SAP) and reserved (SRP) while
-sending nothing, and IS-05 "inactive" means neither. An IEEE 1722 talker is the exception:
-it is started and stopped with Start and Stop, which an AES70-22 entity sends as
-START_STREAMING and STOP_STREAMING, as the talker holds no connection of its own.
+constraints, an AES67 sender's destination apart (below). IS-05 `master_enable` enables
+and disables it with the AES70 method `ApplyEndpointCommand`: ConnectAndStart and
+StopAndDisconnect (AES70-21 Annex F). Stop alone would leave the endpoint Connected, still
+announced (SAP) and reserved (SRP) while sending nothing, and IS-05 "inactive" means
+neither. An IEEE 1722 talker is the exception: it is started and stopped with Start and
+Stop, which an AES70-22 entity sends as START_STREAMING and STOP_STREAMING, as the talker
+holds no connection of its own.
 `/active` reads the endpoint's state in `EndpointStatuses`:
 
 - An IEEE 1722 or Dante sender is disabled while Connected, where Stop leaves a talker
@@ -100,6 +101,44 @@ another controller reaches `/active` at once, and IS-04 the next time the device
 described. An RTP application is the exception: an AES67 application's statuses, and
 those of an application that describes its streams itself, are observed, so IS-04
 follows that change too.
+
+### AES67 sender destinations
+
+An AES67 sender has a settable `destination_ip` and `destination_port` when its application
+conforms to `Aes67SenderDestinationSettable`, saying it implements
+`SetEndpointAdaptationData` (SwiftOCA cannot tell whether a subclass overrides a method), its
+adaptation data advertises a cast mode (AES70-21 `Aes67StreamTransmissionCapabilities`), and
+it has `IPParameters` or a network assignment to put a destination on; otherwise its
+destination stays fixed, as its other parameters always do. IS-05 constraints are advisory,
+so `destination_ip` carries none; a PATCH parses it (`inet_pton`) and refuses (400) an
+address the sender cannot send to: a group without MulticastCapable, a unicast address
+without UnicastCapable, the unspecified or a loopback address, or an IPv6 address, which the
+SDP an AES67 sender describes (`IN IP4`) cannot carry yet; the address the sender already
+sends to always passes, and addresses are compared parsed, not as strings. IS-05 lets a
+sender choose its own address for `auto`; a bridge output has no pool to choose from, so
+`auto` keeps the address or port the sender has. A sender with no destination has nothing
+for `auto` to keep: a change that needs one (a new port) is refused (400), while an
+activation that changes nothing else is not, whether it stages `auto` or the 0.0.0.0 that
+`/staged`, starting as `/active`, already holds. A sender that reports no source port of its own sends from its
+destination port, so `source_port` follows a new `destination_port` only if it is staged
+`auto` with it; otherwise `/staged` and `/active` keep the value staged before.
+
+A changed destination is set with `SetEndpointAdaptationData`: the endpoint's own adaptation
+data with the first `IPParameters`' destination changed (one on its first network assignment
+if it has none) and no `ActiveSDP`, which only `ConfigureEndpointFromSDP` sets. If the
+adaptation data cannot be read, the activation fails (500). If `master_enable` is true,
+ConnectAndStart then starts the sender, whatever its status reads, as a proxy may report the
+Ready a move leaves (the media bridge's) only later; a device that moved a running stream in
+place may refuse that start (InvalidRequest), which counts as success if its status says
+Running. If it is false, a sender that was enabled is stopped with StopAndDisconnect first.
+A `destination_port` outside 1-65535 is refused (400). An activation that
+changes neither address nor port sends nothing but a change of `master_enable`, so the stream
+runs on. A refused destination fails the activation as the device's status says
+(ParameterError 400, Locked 423); a start refused after it gives the sender back the
+adaptation data it had, description and media selection included, whatever its destination
+was, and starts it again if it was running. `/active` reads a sender's destination from its
+`ActiveSDP`, or from its first `IPParameters` on a device that keeps the data as it was given,
+and then counts it enabled only while its status is Running.
 
 ### Activating RTP receivers
 

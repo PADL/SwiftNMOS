@@ -16,6 +16,8 @@ let package = Package(
   ],
   dependencies: [
     .package(url: "https://github.com/PADL/SwiftOCA", branch: "main"),
+    // its address classification (in_addr/in6_addr isMulticast) arrived in 0.6.0
+    .package(url: "https://github.com/PADL/SocketAddress", from: "0.6.0"),
     // main until a release after 0.28.0 includes #289; then from: that release
     .package(url: "https://github.com/swhitty/FlyingFox", branch: "main"),
     .package(url: "https://github.com/apple/swift-log", from: "1.6.2"),
@@ -56,6 +58,7 @@ let package = Package(
       dependencies: [
         "NMOS",
         "NMOSDiscovery",
+        .product(name: "SocketAddress", package: "SocketAddress"),
         .product(name: "SwiftOCA", package: "SwiftOCA"),
         .product(name: "SwiftOCADevice", package: "SwiftOCA"),
         .product(name: "FlyingFox", package: "FlyingFox"),

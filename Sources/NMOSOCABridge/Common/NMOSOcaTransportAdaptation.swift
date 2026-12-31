@@ -56,8 +56,15 @@ public protocol NMOSOcaTransportAdaptation: Sendable {
   // MARK: IS-05
 
   /// The constraints on a receiving endpoint's transport parameters, one element per leg.
-  /// A sender's stream is set up outside NMOS, so its parameters are fixed at what they are.
   func receiverConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]]
+
+  /// The constraints on a sending endpoint's transport parameters, one element per leg. By
+  /// default a sender's stream is set up outside NMOS, so each is fixed at what it is.
+  func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]]
+
+  /// Checks settings about to be staged on the endpoint beyond what its advisory constraints
+  /// say. Throws `NMOSConnectionError.invalid` (400) for a value it cannot be given.
+  func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws
 
   /// The endpoint's current connection, read from its adaptation data. The peer ID is
   /// nil: the device does not know which NMOS resource is at the other end.
@@ -75,8 +82,13 @@ public protocol NMOSOcaTransportAdaptation: Sendable {
 
   /// Applies the settings to a receiving endpoint through the application's AES70
   /// methods. Throws `NMOSConnectionError`; the new state is read back from the device
-  /// afterwards. A sender is enabled and disabled by `enableSender`.
+  /// afterwards.
   func activateReceiver(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws
+
+  /// Applies the settings to a sending endpoint. Throws `NMOSConnectionError`; the new state
+  /// is read back from the device afterwards. By default its parameters are fixed, so only
+  /// `master_enable` can change, through `enableSender`.
+  func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws
 
   /// Enables or disables a sending endpoint, as its IS-05 `master_enable` says. Throws
   /// `NMOSConnectionError`; the new state is read back from the device afterwards.
@@ -137,8 +149,20 @@ public extension NMOSOcaTransportAdaptation {
 
   func constraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
     guard endpoint.isSender else { return try await receiverConstraints(of: endpoint) }
-    return try await active(of: endpoint).transportParameters.map { $0.mapValues { .fixed($0) } }
+    return try await senderConstraints(of: endpoint)
   }
+
+  func senderConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
+    try await fixedConstraints(of: endpoint)
+  }
+
+  /// Each of the endpoint's transport parameters fixed at what it is now.
+  func fixedConstraints(of endpoint: NMOSOcaEndpoint) async throws -> [[String: NMOSConstraint]] {
+    try await active(of: endpoint).transportParameters.map { $0.mapValues { .fixed($0) } }
+  }
+
+  /// The constraints say all there is to check.
+  func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {}
 
   /// A sender is disabled only while Connected, where an IEEE 1722 talker stopped with Stop
   /// waits (STREAMING_WAIT); a talker with no listener, or a Dante transmit channel, is Ready.
@@ -155,9 +179,20 @@ public extension NMOSOcaTransportAdaptation {
 
   func activate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
     guard endpoint.isSender else { return try await activateReceiver(endpoint, staged: staged) }
-    // a sender's parameters are fixed by its constraints, so only the enablement can change
-    guard try await staged.masterEnable != active(of: endpoint).masterEnable else { return }
-    try await enableSender(endpoint, staged.masterEnable)
+    try await activateSender(endpoint, staged: staged)
+  }
+
+  /// The parameters are fixed by the constraints, so only the enablement can change; an
+  /// unchanged one is not sent.
+  func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
+    try await enableSender(endpoint, staged.masterEnable, from: active(of: endpoint))
+  }
+
+  /// Enables or disables a sending endpoint whose state is `current` as `enabled` says, sending
+  /// nothing when it is so already.
+  func enableSender(_ endpoint: NMOSOcaEndpoint, _ enabled: Bool, from current: NMOSConnectionState) async throws {
+    guard enabled != current.masterEnable else { return }
+    try await enableSender(endpoint, enabled)
   }
 
   /// Enables a sending endpoint with ApplyEndpointCommand ConnectAndStart and disables it with
@@ -177,12 +212,16 @@ public extension NMOSOcaTransportAdaptation {
         command: command,
         from: NMOSOcaControlController.connection
       )
-    } catch Ocp1Error.status(.locked) {
-      throw NMOSConnectionError(Ocp1Error.status(.locked))
     } catch {
-      let reason = if case let Ocp1Error.status(status) = error { "\(status)" } else { "\(error)" }
-      throw NMOSConnectionError.failed("The device refused ApplyEndpointCommand \(command) (\(reason))")
+      throw Self.refusal(of: command, error)
     }
+  }
+
+  /// The IS-05 error for an ApplyEndpointCommand the device refused with `error`.
+  internal static func refusal(of command: OcaMediaStreamEndpointCommand, _ error: any Error) -> NMOSConnectionError {
+    if case Ocp1Error.status(.locked) = error { return NMOSConnectionError(error) }
+    let reason = if case let Ocp1Error.status(status) = error { "\(status)" } else { "\(error)" }
+    return NMOSConnectionError.failed("The device refused ApplyEndpointCommand \(command) (\(reason))")
   }
 
   /// What an activation that succeeded leaves the endpoint doing, read from the device.
