@@ -35,7 +35,7 @@ public protocol Aes67SenderDestinationSettable: SwiftOCADevice.Aes67OcaMediaTran
 /// ApplyEndpointCommand starts it (AES70-21 §10.2.4).
 extension NMOSOcaRTPAdaptation {
   /// RFC 3551's default RTP port, for an endpoint that has not been given one.
-  private static let defaultPort: Int64 = 5004
+  nonisolated private static let defaultPort: UInt16 = 5004
   nonisolated private static let unspecifiedAddress = "0.0.0.0"
 
   // MARK: Reading
@@ -101,34 +101,44 @@ extension NMOSOcaRTPAdaptation {
   }
 
   public func active(of endpoint: NMOSOcaEndpoint) async throws -> NMOSConnectionState {
+    var state: NMOSConnectionState
+    if endpoint.isSender {
+      state = await senderActive(of: endpoint).state
+    } else {
+      let sdp = await activeSDP(of: endpoint)
+      let parameters = await Self.receiverParameters(sdp, interfaces: endpoint.interfaceAddresses)
+      state = NMOSConnectionState(masterEnable: sdp != nil && isReceiverEnabled(endpoint), transportParameters: [parameters])
+    }
+    // with one leg there is nothing for this to say that `master_enable` does not
+    state.transportParameters[0]["rtp_enabled"] = true
+    return state
+  }
+
+  /// A sender's `/active` state but `rtp_enabled`, and the destination it reports there (unspecified, on the
+  /// default port, when it sends nowhere). Without a description, the destination is read from
+  /// IPParameters, as a device may keep adaptation data as it was given.
+  private func senderActive(of endpoint: NMOSOcaEndpoint) async -> (state: NMOSConnectionState, destination: Destination) {
     let sdp = await activeSDP(of: endpoint)
     let interfaces = await endpoint.interfaceAddresses
     let ip = adaptationData(of: endpoint)?.ipParameters.first
-
-    var parameters: NMOSTransportParameters
-    let enabled: Bool
-    if endpoint.isSender {
-      // without a description, from IPParameters: a device may keep adaptation data as given
-      let destination = Self.senderDestination(sdp, ip)
-      let port = destination?.port ?? Self.defaultPort
-      let sourcePort = ip.map { Int64($0.sourcePort) }.flatMap { $0 == 0 ? nil : $0 } ?? port
-      let ipSource = ip.flatMap { Self.specified($0.sourceAddress) }
-      let source = sdp.map { $0.sourceAddress ?? $0.originAddress } ?? ipSource
-      parameters = [
-        "source_ip": .string(source ?? interfaces.first ?? Self.unspecifiedAddress),
-        "destination_ip": .string(destination?.address ?? Self.unspecifiedAddress),
-        "source_port": .integer(sourcePort),
-        "destination_port": .integer(port),
-      ]
-      // with no description, enabled only while the status says it sends
-      enabled = sdp != nil ? isSenderEnabled(endpoint) : destination != nil && state(of: endpoint) == .running
-    } else {
-      parameters = Self.receiverParameters(sdp, interfaces: interfaces)
-      enabled = sdp != nil && isReceiverEnabled(endpoint)
+    let destination = Self.senderDestination(sdp, ip)
+    // an SDP whose address does not parse still says the port
+    let reported = destination ?? Destination(address: Destination.unspecified.address, port: sdp?.destinationPort ?? Self.defaultPort)
+    let sourcePort = ip.flatMap { $0.sourcePort == 0 ? nil : $0.sourcePort } ?? reported.port
+    let ipSource = ip.map(\.sourceAddress).flatMap {
+      $0.isEmpty || AnySocketAddress(ipAddress: $0)?.isUnspecified == true ? nil : $0
     }
-    // with one leg there is nothing for this to say that `master_enable` does not
-    parameters["rtp_enabled"] = true
-    return NMOSConnectionState(masterEnable: enabled, transportParameters: [parameters])
+    let source = sdp.map { $0.sourceAddress ?? $0.originAddress } ?? ipSource
+    let parameters: NMOSTransportParameters = [
+      "source_ip": .string(source ?? interfaces.first ?? Self.unspecifiedAddress),
+      // an address the device reports that is not one is shown as it is
+      "destination_ip": .string(destination?.text ?? sdp?.destinationAddress ?? Self.unspecifiedAddress),
+      "source_port": .integer(Int64(sourcePort)),
+      "destination_port": .integer(Int64(reported.port)),
+    ]
+    // with no description, enabled only while the status says it sends
+    let enabled = sdp != nil ? isSenderEnabled(endpoint) : destination != nil && state(of: endpoint) == .running
+    return (NMOSConnectionState(masterEnable: enabled, transportParameters: [parameters]), reported)
   }
 
   /// What a receiver's parameters are when it receives the described stream; with no
@@ -136,7 +146,7 @@ extension NMOSOcaRTPAdaptation {
   private static func receiverParameters(_ sdp: MediaStreamSDP?, interfaces: [String]) -> NMOSTransportParameters {
     guard let sdp else {
       return [
-        "source_ip": .null, "multicast_ip": .null, "destination_port": .integer(defaultPort),
+        "source_ip": .null, "multicast_ip": .null, "destination_port": .integer(Int64(defaultPort)),
         "interface_ip": interfaces.first.map { .string($0) } ?? "auto",
       ]
     }
@@ -309,9 +319,7 @@ extension NMOSOcaRTPAdaptation {
       }
       sdp.destinationAddress = interface
     }
-    if let port = parameters["destination_port"]?.integerValue {
-      sdp.destinationPort = UInt16(clamping: port)
-    }
+    if let port = try Self.port(parameters["destination_port"]) { sdp.destinationPort = port }
     sdp.sourceAddress = parameters["source_ip"]?.nonEmptyString
     sdp.direction = .receiveOnly
 
@@ -351,7 +359,7 @@ extension NMOSOcaRTPAdaptation {
       originAddress: unspecifiedAddress,
       sessionName: endpoint.endpoint.userLabel.isEmpty ? "NMOS" : endpoint.endpoint.userLabel,
       destinationAddress: unspecifiedAddress,
-      destinationPort: UInt16(defaultPort),
+      destinationPort: defaultPort,
       payloadType: sampleSize == 16 ? 96 : 97,
       sampleSize: sampleSize,
       sampleRate: UInt32(exactly: mode.samplingRate.rounded()).flatMap { $0 > 0 ? $0 : nil } ?? 48000,
@@ -363,49 +371,40 @@ extension NMOSOcaRTPAdaptation {
 
   // MARK: Sender destination
 
-  /// Where a sender sends: IS-05 `destination_ip`, in inet_ntop's form so that two spellings
-  /// of one address compare equal, and `destination_port`.
+  /// Where a sender sends: IS-05 `destination_ip`, as its IP address without a port, so that
+  /// two spellings of one address are equal, and `destination_port`.
   private struct Destination: Equatable {
-    let address: String
-    var port: Int64
+    var address: AnySocketAddress
+    var port: UInt16
 
-    init(_ parsed: sockaddr_in, port: Int64) {
-      self.init(canonical: (try? parsed.presentationAddressNoPort) ?? NMOSOcaRTPAdaptation.unspecifiedAddress, port: port)
-    }
+    static let unspecified = Destination(address: AnySocketAddress(ipAddress: unspecifiedAddress)!, port: defaultPort)
 
-    /// An address that is not IPv4 is kept as it is.
-    init(address: String, port: Int64) {
-      guard let parsed = NMOSOcaRTPAdaptation.ipv4(address) else { self.init(canonical: address, port: port); return }
-      self.init(parsed, port: port)
-    }
-
-    private init(canonical address: String, port: Int64) {
-      self.address = address
-      self.port = port
-    }
-
-    var isUnspecified: Bool { address == NMOSOcaRTPAdaptation.unspecifiedAddress }
-  }
-
-  /// `text` parsed as an IPv4 address (inet_pton), nil when it is not one.
-  nonisolated private static func ipv4(_ text: String) -> sockaddr_in? {
-    try? sockaddr_in(family: sa_family_t(AF_INET), presentationAddress: text)
-  }
-
-  /// `text`, nil when it is empty or the unspecified IPv4 address: an address that names nothing.
-  nonisolated private static func specified(_ text: String) -> String? {
-    text.isEmpty || ipv4(text)?.isUnspecified == true ? nil : text
+    var text: String { address.text }
+    var isUnspecified: Bool { address.isUnspecified }
   }
 
   /// Where a sender sends, from its description, else from its first IPParameters for a device
-  /// that keeps the adaptation data as it was given; nil when it is sent nowhere.
-  private static func senderDestination(
-    _ sdp: MediaStreamSDP?,
-    _ ip: Aes67EndpointIPParameters?
-  ) -> Destination? {
-    if let sdp { return Destination(address: sdp.destinationAddress, port: Int64(sdp.destinationPort)) }
-    guard let ip, let address = specified(ip.destinationAddress) else { return nil }
-    return Destination(address: address, port: ip.destinationPort == 0 ? defaultPort : Int64(ip.destinationPort))
+  /// that keeps the adaptation data as it was given; nil when it is sent nowhere, or to
+  /// something that is not an address.
+  private static func senderDestination(_ sdp: MediaStreamSDP?, _ ip: Aes67EndpointIPParameters?) -> Destination? {
+    if let sdp {
+      return AnySocketAddress(ipAddress: sdp.destinationAddress).map { Destination(address: $0, port: sdp.destinationPort) }
+    }
+    guard let ip, let address = AnySocketAddress(ipAddress: ip.destinationAddress), !address.isUnspecified else {
+      return nil
+    }
+    return Destination(address: address, port: ip.destinationPort == 0 ? defaultPort : ip.destinationPort)
+  }
+
+  /// A staged port parameter as a port: nil when it is absent or `auto`. The IS-05 schema check
+  /// has refused anything outside 1-65535 (NMOSConnectionValidation); a value that is not one
+  /// is refused (400) all the same, never clamped.
+  private static func port(_ value: NMOSJSONValue?) throws -> UInt16? {
+    guard let value = value?.integerValue else { return nil }
+    guard let port = UInt16(exactly: value), port > 0 else {
+      throw NMOSConnectionError.invalid("`destination_port` \(value) is not a port")
+    }
+    return port
   }
 
   /// The AES70-21 Aes67StreamTransmissionCapabilities and Aes67EndpointAdaptationData of a
@@ -442,12 +441,12 @@ extension NMOSOcaRTPAdaptation {
   /// A staged change of destination is set with SetEndpointAdaptationData, then the sender is
   /// started with ConnectAndStart (AES70-21 Annex F) if `master_enable` is true (start(_:)), or
   /// stopped and disconnected first with StopAndDisconnect if it is false and the sender is
-  /// enabled. An unchanged destination is not sent, so the stream runs
-  /// on. A failure puts the sender back as it was: its adaptation data as it was read before.
+  /// enabled. An unchanged destination is not sent, so the stream runs on. A failure puts the
+  /// sender back as it was: its adaptation data as it was read before.
   public func activateSender(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
     let endpoint = endpoint.refreshed
-    let current = try await active(of: endpoint)
-    guard let (modes, data) = settable(endpoint), let wanted = try Self.move(staged, from: current, modes) else {
+    let (current, previous) = await senderActive(of: endpoint)
+    guard let (modes, data) = settable(endpoint), let wanted = try Self.move(staged, from: previous, current, modes) else {
       return try await enableSender(endpoint, staged.masterEnable, from: current)
     }
     let original = endpoint.endpoint.adaptationData
@@ -468,28 +467,32 @@ extension NMOSOcaRTPAdaptation {
   public func validate(_ endpoint: NMOSOcaEndpoint, staged: NMOSConnectionState) async throws {
     let endpoint = endpoint.refreshed
     guard let modes = settable(endpoint)?.modes else { return }
-    _ = try await Self.move(staged, from: active(of: endpoint), modes)
+    let (current, previous) = await senderActive(of: endpoint)
+    _ = try Self.move(staged, from: previous, current, modes)
   }
 
-  /// The destination `staged` moves a sender at `current` to, nil when it stays where it is.
+  /// The destination `staged` moves a sender at `previous`, whose `/active` state is `current`,
+  /// to; nil when it stays where it is.
   /// `auto` keeps the address or port the sender has: IS-05 lets a sender choose, and a bridge
   /// output has no pool to choose from. Throws `invalid` (400) for an explicit address parse(_:) or
   /// classify(_:_:) refuses, and for a move that leaves `auto` with no address to keep.
   private static func move(
     _ staged: NMOSConnectionState,
-    from current: NMOSConnectionState,
+    from previous: Destination,
+    _ current: NMOSConnectionState,
     _ modes: Aes67StreamTransmissionCapabilities
   ) throws -> Destination? {
-    let previous = destination(in: current)
     let parameters = staged.transportParameters.first ?? [:]
     var wanted = previous
-    // the IS-05 schema check has refused a port outside 1-65535 (NMOSConnectionValidation)
-    if let port = parameters["destination_port"]?.integerValue { wanted.port = port }
-    // the address the sender sends to passes, whatever it is: /staged starts as /active
-    if let text = parameters["destination_ip"]?.explicitString, Destination(address: text, port: 0).address != previous.address {
-      let parsed = try parse(text)
-      try classify(parsed, modes)
-      wanted = Destination(parsed, port: wanted.port)
+    if let port = try port(parameters["destination_port"]) { wanted.port = port }
+    // the text `/active` shows, which `/staged` starts as, passes unparsed: a device may report
+    // a destination that is no address
+    let reported = current.transportParameters.first?["destination_ip"]?.stringValue
+    if let text = parameters["destination_ip"]?.explicitString, text != reported {
+      let address = try parse(text)
+      // the address the sender sends to passes, whatever it is: /staged starts as /active
+      if address != previous.address { try classify(address, modes) }
+      wanted.address = address
     }
     guard wanted != previous else { return nil }
     guard !wanted.isUnspecified else {
@@ -498,22 +501,24 @@ extension NMOSOcaRTPAdaptation {
     return wanted
   }
 
-  /// `address` parsed (inet_pton) as the IPv4 address an AES67 sender can describe: its SDP is
-  /// `IN IP4` (RFC 8866 Section 5.7), so an IPv6 address is refused (400) until it is not.
-  private static func parse(_ address: String) throws -> sockaddr_in {
-    if let parsed = ipv4(address) { return parsed }
-    if (try? sockaddr_in6(family: sa_family_t(AF_INET6), presentationAddress: address)) != nil {
-      throw NMOSConnectionError.invalid("IPv6 not supported by this sender")
+  /// `text` parsed (inet_pton) as an address; throws `invalid` (400) for one that is not.
+  private static func parse(_ text: String) throws -> AnySocketAddress {
+    guard let address = AnySocketAddress(ipAddress: text) else {
+      throw NMOSConnectionError.invalid("`destination_ip` \(text) is not an address a sender can send to")
     }
-    throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
+    return address
   }
 
-  /// Refuses (400) an address no sender sends to, the unspecified or a loopback one, and a
-  /// unicast address or group the sender's TransmissionCapabilities lack.
-  private static func classify(_ parsed: sockaddr_in, _ modes: Aes67StreamTransmissionCapabilities) throws {
+  /// Refuses (400) an address the sender cannot be moved to: an IPv6 one, as its SDP is
+  /// `IN IP4` (RFC 8866 Section 5.7); the unspecified or a loopback one; and a unicast address
+  /// or group its TransmissionCapabilities lack.
+  private static func classify(_ address: AnySocketAddress, _ modes: Aes67StreamTransmissionCapabilities) throws {
+    guard address.family == sa_family_t(AF_INET) else {
+      throw NMOSConnectionError.invalid("IPv6 not supported by this sender")
+    }
+    let parsed = address.asStorage()
     guard !parsed.isUnspecified, !parsed.isLoopback else {
-      let address = (try? parsed.presentationAddressNoPort) ?? ""
-      throw NMOSConnectionError.invalid("`destination_ip` \(address) is not an address a sender can send to")
+      throw NMOSConnectionError.invalid("`destination_ip` \(address.text) is not an address a sender can send to")
     }
     if parsed.isMulticast, !modes.contains(.multicastCapable) {
       throw NMOSConnectionError.invalid("This sender cannot send to a multicast group (no MulticastCapable)")
@@ -523,22 +528,13 @@ extension NMOSOcaRTPAdaptation {
     }
   }
 
-  /// The destination a sender's `/active` state reports.
-  private static func destination(in state: NMOSConnectionState) -> Destination {
-    let parameters = state.transportParameters.first ?? [:]
-    return Destination(
-      address: parameters["destination_ip"]?.explicitString ?? unspecifiedAddress,
-      port: parameters["destination_port"]?.integerValue ?? defaultPort
-    )
-  }
-
   /// A settable sender's own AES70-21 Aes67EndpointAdaptationData (settable(_:)) pointed at
   /// `destination`: the first IPParameters' destination changed, and no ActiveSDP or media
   /// selection, which ConfigureEndpointFromSDP sets.
   private static func pointed(_ data: Aes67EndpointAdaptationData, at destination: Destination) throws -> OcaAdaptationData {
     var data = data
-    data.ipParameters[0].destinationAddress = destination.address
-    data.ipParameters[0].destinationPort = UInt16(clamping: destination.port)
+    data.ipParameters[0].destinationAddress = destination.text
+    data.ipParameters[0].destinationPort = destination.port
     (data.activeSDP, data.mediaIDType, data.mediaID) = ("", .none, "")
     do {
       return try data.blob
@@ -612,4 +608,22 @@ extension NMOSOcaRTPAdaptation {
       throw NMOSConnectionError(error)
     }
   }
+}
+
+private extension AnySocketAddress {
+  /// `text` parsed (inet_pton) as an IPv4 or IPv6 address without a port
+  /// (`init(ipAddressFor:)`), so that two spellings of one address are equal; nil for neither.
+  init?(ipAddress text: String) {
+    let parsed = [AF_INET, AF_INET6].lazy.compactMap {
+      (try? AnySocketAddress(family: sa_family_t($0), presentationAddress: text))
+        .flatMap { try? AnySocketAddress(ipAddressFor: $0) }
+    }.first
+    guard let parsed else { return nil }
+    self = parsed
+  }
+
+  /// The address in presentation form (inet_ntop), for the wire, the client and messages.
+  var text: String { (try? presentationAddressNoPort) ?? "" }
+
+  var isUnspecified: Bool { asStorage().isUnspecified }
 }

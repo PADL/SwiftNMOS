@@ -434,7 +434,7 @@ final class SenderDestinationTests: XCTestCase {
   }
 
   /// A `destination_port` outside 1-65535 is refused at PATCH (IS-05 sender_transport_params_rtp),
-  /// not clamped, and nothing is sent.
+  /// not clamped, and nothing is sent; 65535 is a port.
   @OcaDevice
   func testAnOutOfRangeDestinationPortIsRefused() async throws {
     let application = try await makeApplication()
@@ -446,6 +446,69 @@ final class SenderDestinationTests: XCTestCase {
     }
     XCTAssertTrue(application.adaptations.isEmpty)
     XCTAssertTrue(application.commands.isEmpty)
+    let highest = try await patch(stack, path, ["transport_params": [["destination_port": 65535]]])
+    XCTAssertEqual(highest, .ok)
+    XCTAssertEqual(try destinations(application), ["239.0.0.1:65535"])
+  }
+
+  /// Two spellings of the address a sender has are one address: `/active` shows it in its
+  /// standard form, restaging another spelling of it changes nothing, while another address of
+  /// that family is checked (IPv6 is refused).
+  @OcaDevice
+  func testTwoSpellingsOfOneAddressAreEqual() async throws {
+    let application = try await makeApplication(data: Self.adaptationData("ff3e:0::0:1", sdp: ""))
+    application.storesAdaptationAsSent = true
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let active = try await stack.send(.GET, "\(path)/active")
+    XCTAssertEqual(active.json?["transport_params"]?.arrayValue?.first?["destination_ip"], "ff3e::1")
+    let same = try await stage(stack, path, "ff3e:0:0::0:1")
+    XCTAssertEqual(same, .ok)
+    let other = try await stage(stack, path, "ff3e::2")
+    XCTAssertEqual(other, .badRequest)
+    XCTAssertTrue(application.adaptations.isEmpty)
+  }
+
+  /// A device that reports a destination that is no address shows it as it is, with its port,
+  /// and an activation that leaves what `/staged` copied from it changes nothing.
+  @OcaDevice
+  func testADestinationThatIsNoAddressIsShownAndPasses() async throws {
+    let sdp = Self.multicast.replacingOccurrences(of: "c=IN IP4 239.0.0.1/32", with: "c=IN IP4 sender.local")
+      .replacingOccurrences(of: "m=audio 5004", with: "m=audio 6000")
+    let application = try await makeApplication(data: Self.adaptationData("sender.local", port: 6000, sdp: sdp))
+    let stack = try await ConnectionStack([application])
+    let path = "senders/\(await stack.id(application, 1001))"
+    let active = try await stack.send(.GET, "\(path)/active")
+    let leg = active.json?["transport_params"]?.arrayValue?.first
+    XCTAssertEqual(leg?["destination_ip"], "sender.local")
+    XCTAssertEqual(leg?["destination_port"], 6000)
+    // `/staged` starts as `/active`, so an enable-only PATCH stages it again
+    let same = try await patch(stack, path, ["master_enable": true])
+    XCTAssertEqual(same, .ok)
+    XCTAssertTrue(application.adaptations.isEmpty)
+  }
+
+  /// A destination set on the device reads back as it was staged, whether the device rebuilds
+  /// its ActiveSDP from the new IPParameters or keeps the data as sent.
+  @OcaDevice
+  func testADestinationRoundTripsThroughTheDevice() async throws {
+    for storesAsSent in [false, true] {
+      let application = try await makeApplication()
+      application.storesAdaptationAsSent = storesAsSent
+      let stack = try await ConnectionStack([application])
+      let path = "senders/\(await stack.id(application, 1001))"
+      let status = try await patch(stack, path, [
+        "master_enable": true, "transport_params": [["destination_ip": "239.1.2.3", "destination_port": 65535]],
+      ])
+      XCTAssertEqual(status, .ok)
+      XCTAssertEqual(try destinations(application), ["239.1.2.3:65535"])
+      let stored = try application.endpoint(1001).adaptationData.decode(Aes67EndpointAdaptationData.self)
+      XCTAssertEqual(MediaStreamSDP(sdpString: stored.activeSDP)?.destinationAddress, storesAsSent ? nil : "239.1.2.3")
+      let active = try await stack.send(.GET, "\(path)/active")
+      let leg = active.json?["transport_params"]?.arrayValue?.first
+      XCTAssertEqual(leg?["destination_ip"], "239.1.2.3", "stores as sent: \(storesAsSent)")
+      XCTAssertEqual(leg?["destination_port"], 65535, "stores as sent: \(storesAsSent)")
+    }
   }
 
   /// An application that does not say it sets destinations keeps them fixed, whatever cast
